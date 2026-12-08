@@ -157,6 +157,11 @@ python3 -m ai_trader.walkforward --train-years 3 --blind-years 1 --live-years 1
 selfcheck 가 이 경계를 지킨다 — 관측 팩 전체를 재귀로 훑어 `verdict`·`buy`·`sell`·`action`·
 `recommendation`·`order` 키가 하나라도 있으면 실패한다. (`macd.signal` 은 지표 선 이름이라 예외다.)
 
+토스 시세로 돌 때는 종목마다 **장중 등락**(`intraday`)도 같이 간다 — 오늘 정규장 1분봉에서
+30분 전·2시간 전 대비 등락이다. 시가 대비가 아니라서 밤사이 갭이 빠진다. 정규장 봉이 덜 쌓였으면
+값을 비워 두고, 어제·프리마켓 봉으로 메우지 않는다. 시장별로 그 2시간 등락의 등가중 평균과
+오른·내린 종목 수(`장중 흐름`)를 따로 붙여, 종목 하나보다 묶음 전체의 방향과 세기를 먼저 보게 한다.
+
 지표를 계산하려면 고가·저가가 필요하다. 그래서 모든 피드의 캔들을
 `{date, open, high, low, close, volume}` 으로 통일했다 — 종가만 넘기면 ADX 와 매물대가 조용히 죽는다.
 

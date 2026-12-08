@@ -151,6 +151,42 @@ def describe(closes: list[float], volumes: list[float]) -> dict:
     }
 
 
+INTRADAY_LOOKBACK = {"chg_30m_pct": 30, "chg_2h_pct": 120}   # 키 → 몇 분 전과 비교하나
+
+
+def intraday(bars: list[dict]) -> dict:
+    """오늘 정규장 1분봉으로 잰 장중 등락. 측정이지 판단이 아니다.
+
+    기준은 시가가 아니라 'N분 전'이다. 시가에는 밤사이 갭이 섞여 장중 흐름을 가린다.
+    오늘 정규장 봉이 그만큼 안 쌓였으면 None 이다 — 어제·프리마켓 봉으로 메우면 갭이 다시 섞인다.
+    """
+    if not bars:
+        return {"unavailable": "오늘 정규장 1분봉 없음"}
+    times = [datetime.fromisoformat(b["date"]) for b in bars]
+    last = bars[-1]["close"]
+    out: dict = {"bars_today": len(bars)}
+    for key, minutes in INTRADAY_LOOKBACK.items():
+        cutoff = times[-1] - timedelta(minutes=minutes)
+        ref = next((b["close"] for t, b in zip(reversed(times), reversed(bars)) if t <= cutoff), None)
+        out[key] = round((last - ref) / ref * 100, 2) if ref else None
+    return out
+
+
+def intraday_breadth(observations: list[dict]) -> dict:
+    """관측 종목이 장중에 한쪽으로 쏠렸나 — 시장별 2시간 등락의 등가중 평균과 오른·내린 종목 수.
+
+    종목 하나보다 묶음 전체의 방향과 세기를 먼저 보게 하려는 측정이다. 쏠린 날 무엇을 할지는 brain 이 정한다.
+    """
+    moves: dict[str, list[float]] = {}
+    for obs in observations:
+        v = (obs.get("intraday") or {}).get("chg_2h_pct")
+        if v is not None:
+            moves.setdefault(obs.get("market") or C.market_of(obs["symbol"]), []).append(v)
+    return {m: {"symbols": len(vs), "avg_chg_2h_pct": round(sum(vs) / len(vs), 2),
+                "up": sum(v > 0 for v in vs), "down": sum(v < 0 for v in vs)}
+            for m, vs in moves.items()}
+
+
 @dataclass
 class SyntheticFeed:
     """키 없이 도는 결정론적 시장. 한 달 테스트와 self-check 를 여기서 돌린다."""
@@ -264,8 +300,8 @@ class TossFeed:
     def is_open_for(self, symbol: str) -> bool:
         return self.is_open(C.market_of(symbol))
 
-    def candles(self, symbol: str, n: int = 60) -> list[dict]:
-        body = self._get("/api/v1/candles", symbol=symbol, interval="1d", count=n,
+    def candles(self, symbol: str, n: int = 60, interval: str = "1d") -> list[dict]:
+        body = self._get("/api/v1/candles", symbol=symbol, interval=interval, count=n,
                          adjusted="true")
         node = body.get("result", body)
         rows = node.get("candles", []) if isinstance(node, dict) else []
@@ -279,8 +315,9 @@ class TossFeed:
                     if row.get(k) is not None:
                         return float(row[k])
                 return float(default)
+            stamp = str(row.get("timestamp") or row.get("date") or "")
             out.append({
-                "date": str(row.get("timestamp") or row.get("date") or "")[:10],
+                "date": stamp[:10] if interval == "1d" else stamp,   # 분봉은 봉이 끝난 시각까지 둔다
                 "open": f("open", "openPrice"),
                 "high": f("high", "highPrice"),
                 "low": f("low", "lowPrice"),
@@ -289,6 +326,22 @@ class TossFeed:
             })
         out.sort(key=lambda c: c["date"])  # 토스는 최신→과거로 준다
         return out[-n:]
+
+    def session_bars(self, symbol: str) -> list[dict]:
+        """지금 열린 정규장의 1분봉, 과거→최신. 장이 닫혔거나 개장 시각을 모르면 빈 목록이다.
+
+        토스 분봉에는 프리마켓·전날 봉도 섞여 온다. 그 봉으로 재면 밤사이 갭이 장중 흐름으로 보인다.
+        """
+        market = C.market_of(symbol)
+        if not self.is_open(market):
+            return []
+        now = datetime.now(KST)
+        spans = self._cal.get(market, (0, None))[1] or []
+        start = next((a for a, b in spans if a <= now < b), None)
+        if start is None:
+            return []                 # 달력 없이 시각으로만 열렸다고 본 경우 — 개장 시각을 추측하지 않는다
+        return [b for b in self.candles(symbol, 200, interval="1m")   # 한 번에 200봉 = 3시간 20분
+                if datetime.fromisoformat(b["date"]) > start]
 
     def prices(self, symbols: list[str]) -> dict[str, float]:
         body = self._get("/api/v1/prices", symbols=",".join(symbols))
@@ -472,6 +525,11 @@ def observe(feed, symbols: list[str], with_news: bool = True,
             # 봉이 모자라면 지표가 안 나온다. 없는 값을 지어내느니 없다고 말한다.
             row["indicators"] = {"unavailable": f"{type(exc).__name__}: {exc}"}
             row["quant"] = {"unavailable": True}
+        if hasattr(feed, "session_bars"):    # 분봉을 주는 피드(토스)만 — 백테스트 일봉 피드에는 없다
+            try:
+                row["intraday"] = intraday(feed.session_bars(sym))
+            except Exception as exc:
+                row["intraday"] = {"unavailable": f"{type(exc).__name__}: {exc}"}
         return row
 
     # 종목마다 캔들·뉴스가 각각 네트워크를 탄다. 20종목이면 왕복 40번이라 순차로는 사이클이

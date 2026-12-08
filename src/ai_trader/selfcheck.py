@@ -1425,6 +1425,74 @@ def app_only_setting_rejection_says_what_to_do():
         C.LIVE_TRADING = saved
 
 
+def intraday_flow_is_measured_from_two_hours_ago():
+    """브레인이 장중 흐름을 본다. 기준은 시가가 아니라 N분 전 — 오늘 정규장 1분봉 안에서만 잰다.
+
+    토스 분봉에는 프리마켓·전날 봉도 섞여 온다. 그걸로 재면 밤사이 갭이 장중 추세로 보인다.
+    """
+    from datetime import datetime as _dt, timedelta as _td
+    span = {"startTime": "2026-03-25T09:00:00+09:00", "endTime": "2026-03-25T15:30:00+09:00"}
+    cal = {"result": {"today": {"date": "2026-03-25", "integrated": {"regularMarket": span}}}}
+
+    def bars_until(end):
+        out, t = [], end
+        for _ in range(200):                     # 토스는 최신→과거, 최대 200개
+            session = t > _dt.fromisoformat(span["startTime"])
+            i = int((t - _dt.fromisoformat(span["startTime"])).total_seconds() // 60) - 1
+            out.append({"timestamp": t.isoformat(),
+                        "closePrice": str(1000 + i if session else 5000)})   # 프리마켓은 엉뚱한 값
+            t -= _td(minutes=1)
+        return {"result": {"candles": out}}
+
+    class Feed(data.TossFeed):
+        def _get(self, path, **params):
+            if "market-calendar" in path:
+                return cal
+            assert params.get("interval") == "1m", params
+            return bars_until(now)
+
+    saved = data.datetime
+    try:
+        for when, want_2h, want_30m in (("2026-03-25T11:30", 11.66, 2.68),
+                                        ("2026-03-25T10:00", None, 2.92)):
+            now = _dt.fromisoformat(when + ":00+09:00")
+            class Frozen(_dt):
+                @classmethod
+                def now(cls, tz=None): return now.astimezone(tz) if tz else now
+            data.datetime = Frozen
+            bars = Feed().session_bars("005930")
+            assert bars and all(_dt.fromisoformat(b["date"]) > _dt.fromisoformat(span["startTime"])
+                                for b in bars), "정규장 전 봉이 섞였다"
+            got = data.intraday(bars)
+            assert got["chg_2h_pct"] == want_2h, f"{when} 2시간 전 대비: {got}"
+            assert got["chg_30m_pct"] == want_30m, f"{when} 30분 전 대비: {got}"
+        now = _dt.fromisoformat("2026-03-25T16:00:00+09:00")
+        assert Feed().session_bars("005930") == [], "장이 닫혔는데 분봉을 오늘 흐름으로 냈다"
+    finally:
+        data.datetime = saved
+
+    class Synthetic(data.SyntheticFeed):
+        def session_bars(self, symbol):
+            return [{"date": "2026-03-25T09:01:00+09:00", "close": 100.0},
+                    {"date": "2026-03-25T11:01:00+09:00", "close": 110.0}]
+    pack = data.observe(Synthetic(), C.UNIVERSE[:2], with_news=False)
+    assert pack[0]["intraday"]["chg_2h_pct"] == 10.0, pack[0].get("intraday")
+    assert "intraday" not in data.observe(data.SyntheticFeed(), C.UNIVERSE[:1], with_news=False)[0], \
+        "분봉이 없는 피드(백테스트)에 장중 값을 지어냈다"
+
+    flow = data.intraday_breadth([
+        {"symbol": "005930", "market": "KR", "intraday": {"chg_2h_pct": 3.0}},
+        {"symbol": "000660", "market": "KR", "intraday": {"chg_2h_pct": -1.0}},
+        {"symbol": "035420", "market": "KR", "intraday": {"chg_2h_pct": None}},
+        {"symbol": "AAPL", "market": "US", "intraday": {"chg_2h_pct": 0.5}},
+        {"symbol": "MSFT", "market": "US"}])
+    assert flow == {"KR": {"symbols": 2, "avg_chg_2h_pct": 1.0, "up": 1, "down": 1},
+                    "US": {"symbols": 1, "avg_chg_2h_pct": 0.5, "up": 1, "down": 0}}, flow
+    prompt = brain._prompt({"positions": []}, pack, [])
+    assert "장중 흐름" in prompt and '"avg_chg_2h_pct"' in prompt, "묶음 흐름이 브레인에 안 간다"
+    assert "장중 흐름" not in brain._prompt({"positions": []}, [], []), "분봉이 없는데 흐름 칸을 만들었다"
+
+
 CHECKS = [
     ("6:4 슬리브 현금은 섞이지 않는다", sleeves_are_separate),
     ("한 종목 20% 상한이 지켜진다", position_cap_holds),
@@ -1477,6 +1545,7 @@ CHECKS = [
     ("주문 현황이 토스 원장 그대로다", toss_orders_screen_shows_the_ledger),
     ("3.4주 매도는 정수 3주를 먼저 판다", mixed_fractional_sell_sends_whole_shares_first),
     ("앱 설정 때문에 거부되면 할 일을 알린다", app_only_setting_rejection_says_what_to_do),
+    ("장중 흐름은 오늘 정규장 1분봉, N분 전 대비로 잰다", intraday_flow_is_measured_from_two_hours_ago),
 ]
 
 

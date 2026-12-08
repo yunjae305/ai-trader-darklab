@@ -16,7 +16,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import broker, config as C
+from . import broker, config as C, data
 
 DECISION_SCHEMA = {
     "type": "object",
@@ -124,6 +124,14 @@ def _prompt(snapshot: dict, observations: list[dict], history: list[dict]) -> st
         json.dumps(observations, ensure_ascii=False),
         "",
     ]
+    flow = data.intraday_breadth(observations)
+    if flow:
+        parts += [
+            "# 장중 흐름 — 시장별 관측 종목의 2시간 전 대비 등락 등가중 평균, 오른·내린 종목 수",
+            "# intraday 는 오늘 정규장 1분봉 기준이다. 시가 대비가 아니라 N분 전 대비라 밤사이 갭이 빠져 있다.",
+            json.dumps(flow, ensure_ascii=False),
+            "",
+        ]
     if history:
         parts += [
             "# 과거 네 판단과 그 뒤 벌어진 일",
