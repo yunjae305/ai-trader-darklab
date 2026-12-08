@@ -126,11 +126,11 @@ PYTHONPATH=src python3 -m ai_trader.engine stop      # 정지
 어느 모드로 뜰지는 `.env` 가 정한다. `status` 의 `would_start_as` 로 미리 볼 수 있다.
 
 ```
-KIWOOM_MODE=demo + 키움 키   →  모의 (국내 키움 모의주문 / 해외 로컬원장)
-AI_TRADER_LIVE=1            →  실계좌. 이 값은 버튼이 못 바꾼다
+토스 키                     →  모의 (토스 실시세 + 자체 장부, 주문 안 나감)
+토스 키 + AI_TRADER_LIVE=1   →  실계좌 (국내·해외 토스). 이 값은 버튼이 못 바꾼다
 ```
 
-장이 닫혀 있으면 사이클을 건너뛴다. 국장 09:00–15:30 KST.
+장이 닫혀 있으면 사이클을 건너뛴다. 시각은 토스 장 운영 달력을 따른다 (국장 08:00–20:00, 미장 데이·프리·정규·애프터).
 
 ---
 
@@ -175,5 +175,4 @@ systemctl --user restart darklab-bot darklab-dash
 | 폰에서만 안 됨 | portproxy 가 옛 WSL IP 를 가리킨다 — 2번을 다시 |
 | 알림이 안 옴 | `python3 -m ai_trader.check` 의 `알림` 줄 |
 | 재부팅했더니 둘 다 안 떠 있음 | keepalive 가 안 붙었다 — `pgrep -af 'sleep infinity'` 가 비었으면 예약 작업 'DarkLab WSL Autostart' 의 마지막 결과를 본다 |
-| 키움 429 | 정상. 전송 계층이 물러섰다 다시 시도한다 |
 | 체결이 났는데 화면에 없음 | **주문 현황**(증권사 원장)과 **거래 기록**(우리 장부)을 대조 — 주문번호가 열쇠다 |

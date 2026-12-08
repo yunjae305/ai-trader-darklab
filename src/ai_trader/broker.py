@@ -1,11 +1,12 @@
 """주문 집행 계층. 6:4 슬리브 회계는 여기서만 강제된다.
 
 PaperBroker   — 키 없이 도는 모의 계좌 (자체 장부)
-RoutedBroker  — 회계는 PaperBroker 그대로, 주문만 시장별 창구로 내려보낸다
+RoutedBroker  — 회계는 PaperBroker 그대로, 주문만 시장별 토스 창구로 내려보낸다
 
-    국내 (6자리 코드) → KiwoomVenue  (키움 키가 있을 때. KIWOOM_MODE=demo 면 모의투자)
-                     → TossKRVenue  (키움 키가 없으면 토스로 — AI_TRADER_LIVE=1 필요)
-    해외 (영문 티커)  → TossVenue    (모의투자 서버 없음 — AI_TRADER_LIVE=1 필요)
+    국내 (6자리 코드) → TossKRVenue  (지정가 · 정수 · 호가단위)
+    해외 (영문 티커)  → TossVenue    (지정가 · 소수점은 금액 시장가)
+
+토스에는 모의투자 서버가 없다 — 실주문은 AI_TRADER_LIVE=1 일 때만 나간다.
 
 한 포트폴리오가 두 시장을 같이 담으므로 창구는 종목마다 갈린다.
 매수·매도·보유 중 무엇을 할지는 brain 이 정한다. 브로커는 "할 수 있나"만 답한다.
@@ -63,6 +64,22 @@ def _us_limit_price(price: float) -> str:
     value = Decimal(str(price))
     quantum = Decimal("0.01") if value >= 1 else Decimal("0.0001")
     return format(value.quantize(quantum, rounding=ROUND_DOWN), "f")
+
+
+def tick_size(price: int) -> int:
+    """KRX 호가단위 (2023-01 개편). 50만 원 이상은 KOSPI 1,000원 / KOSDAQ 100원인데,
+    1,000원 단위로 내린 값은 KOSDAQ 에서도 유효한 호가라 KOSPI 표 하나로 쓴다."""
+    for limit, tick in ((2_000, 1), (5_000, 5), (20_000, 10), (50_000, 50),
+                        (200_000, 100), (500_000, 500)):
+        if price < limit:
+            return tick
+    return 1_000
+
+
+def snap_price(price: float) -> int:
+    """호가단위에 맞춰 내림. 토스는 안 맞는 가격을 400 invalid-request 로 돌려보낸다."""
+    p = int(price)
+    return p // tick_size(p) * tick_size(p)
 
 
 class Rejected(Exception):
@@ -322,11 +339,11 @@ class PaperBroker:
 
 # ---------------------------------------------------------------------------
 # 주문 창구. 회계는 하지 않는다 — 주문을 내고 결과를 돌려줄 뿐이다.
-# 국내(6자리) → 키움, 해외(영문 티커) → 토스.
+# 국내(6자리) → TossKRVenue, 해외(영문 티커) → TossVenue.
 # ---------------------------------------------------------------------------
 
 def _num(v) -> float:
-    """'+70,000' / '-1200' / None → float. 키움은 부호·콤마가 붙어 온다."""
+    """'+70,000' / '-1200' / None → float. 부호·콤마가 붙어 와도 읽는다."""
     if v is None:
         return 0.0
     if isinstance(v, (int, float)):
@@ -353,18 +370,6 @@ def _first_list(body, *keys) -> list:
             if inner:
                 return inner
     return []
-
-
-def _avail(node: dict) -> float:
-    """주문가능금액. 0 은 유효한 값이므로 예수금으로 대체하지 않는다.
-
-    `ord_alow_amt or entr` 는 숫자 0 을 falsy 로 먹어 예수금을 주문가능금액으로
-    승격시킨다 — 실제로 한 주도 못 사는 계좌를 살 수 있다고 본다. 문자열 '0' 일
-    때는 truthy 라서 통과하므로, 같은 계좌가 응답 표기에 따라 다르게 동작했다.
-    필드가 아예 없을 때만 예수금으로 물러난다.
-    """
-    v = node.get("ord_alow_amt")
-    return _num(v if v is not None and str(v).strip() != "" else node.get("entr"))
 
 
 class Venue:
@@ -615,6 +620,48 @@ class TossVenue(Venue):
             raise Rejected(f"toss {r.status_code}: {r.text[:200]}")
         return r.json()
 
+    ORDER_STATE = {"PENDING": "미체결", "PARTIAL_FILLED": "부분체결", "FILLED": "체결",
+                   "CANCELED": "취소", "REJECTED": "거부", "REPLACED": "정정",
+                   "PENDING_CANCEL": "취소중", "PENDING_REPLACE": "정정중"}
+
+    def orders(self) -> list[dict]:
+        """오늘 낸 주문 — 진행 중(OPEN)과 종료(CLOSED). 국내·해외가 한 목록으로 온다."""
+        from .data import KST
+        from datetime import datetime
+        today = datetime.now(KST).strftime("%Y-%m-%d")
+        raw = []
+        for group in ("OPEN", "CLOSED"):
+            cursor = None
+            for _ in range(5):   # 종료 주문은 100 건씩 나눠 온다. OPEN 은 한 번에 전부 온다.
+                params = {"status": group, "from": today, "to": today, "limit": 100}
+                if cursor:
+                    params["cursor"] = cursor
+                r = self.session.get(f"{C.TOSS_BASE}/api/v1/orders",
+                                     headers=self._headers(account=True), params=params,
+                                     timeout=10)
+                if r.status_code >= 400:
+                    raise Rejected(f"toss {r.status_code}: {r.text[:200]}")
+                node = r.json().get("result") or {}
+                raw += [(group, o) for o in node.get("orders") or []]
+                cursor = node.get("nextCursor")
+                if not (node.get("hasNext") and cursor):
+                    break
+        out = []
+        for group, o in raw:
+            ex = o.get("execution") or {}
+            status = str(o.get("status") or "")
+            qty, filled = _num(o.get("quantity")), _num(ex.get("filledQuantity"))
+            out.append({
+                "time": str(o.get("orderedAt") or "")[11:19], "symbol": o.get("symbol"),
+                "side": "매수" if o.get("side") == "BUY" else "매도",
+                "state": self.ORDER_STATE.get(status, status), "currency": o.get("currency"),
+                "order_qty": qty, "order_price": _num(o.get("price")) or None,
+                "filled_qty": filled, "filled_price": _num(ex.get("averageFilledPrice")) or None,
+                # 종료된 주문의 남은 수량은 더 이상 체결되지 않는다 — 미체결로 세지 않는다.
+                "open_qty": max(qty - filled, 0.0) if group == "OPEN" else 0.0,
+                "order_no": o.get("orderId")})
+        return sorted(out, key=lambda r: r["time"], reverse=True)
+
     # 접수 응답은 체결이 아니다. 시장가는 대개 1 초 안에 찍히고, 지정가는 오래 걸릴 수 있다 —
     # 여기서 오래 기다리지 않고 미체결로 남긴다. 나중에 체결된 것은 장 시작 때 sync() 가 맞춘다.
     CONFIRM_TRIES, CONFIRM_WAIT = 3, 0.7
@@ -659,9 +706,7 @@ class TossVenue(Venue):
 
 
 class TossKRVenue(TossVenue):
-    """토스증권 OpenAPI — 국내주식 주문. 키움 키가 없을 때 국내 주문을 맡는다.
-
-    토스 키 하나로 국내·해외가 다 돌게 하려는 것이다. 모의투자 서버가 없으므로
+    """토스증권 OpenAPI — 국내주식 주문. 모의투자 서버가 없으므로
     해외와 같은 규칙이다: AI_TRADER_LIVE=1 이어야만 나간다.
     """
     market = "KR"
@@ -670,12 +715,7 @@ class TossKRVenue(TossVenue):
 
     @staticmethod
     def order_body(symbol: str, side: str, qty: float, price: float) -> dict:
-        """국내는 정수 수량 + 지정가. 가격은 원 단위 정수이고 호가단위에 맞아야 한다.
-
-        호가단위는 내림으로 맞춘다. KOSPI 표(50만 이상 1,000원)로 내린 값은 KOSDAQ
-        (100원) 에서도 유효한 호가다.
-        """
-        from .kiwoom import snap_price
+        """국내는 정수 수량 + 지정가. 가격은 원 단위 정수이고 호가단위에 맞아야 한다."""
         q = int(qty)
         if q <= 0 or q != qty:
             raise Rejected(f"국내 주문 수량은 양의 정수여야 한다: {qty}")
@@ -687,125 +727,7 @@ class TossKRVenue(TossVenue):
                 "clientOrderId": uuid.uuid4().hex[:32]}
 
 
-class KiwoomVenue(Venue):
-    """키움 REST — 국내주식 주문. 토스와 달리 모의투자 서버(mockapi)가 따로 있다.
-
-    demo 주문은 돈이 걸리지 않으므로 AI_TRADER_LIVE 없이도 나간다.
-    real 은 토스와 같은 규칙이다: AI_TRADER_LIVE=1 이어야만 나간다.
-    """
-    market = "KR"
-    name = "키움증권"
-    CAN_CONFIRM = True
-
-    def __init__(self):
-        from .kiwoom import Kiwoom
-        self.api = Kiwoom()
-        self.name = f"키움증권({self.api.mode})"
-
-    @staticmethod
-    def unavailable() -> str:
-        if C.have_kiwoom_keys():
-            return ""
-        return (f"KIWOOM_MODE={C.KIWOOM_MODE} 에 맞는 "
-                f"APP_KEY{C._KW_SUFFIX}/APP_SECRET{C._KW_SUFFIX} 없음")
-
-    def positions(self) -> list[dict]:
-        return self._positions_from(self.api.balance())
-
-    @staticmethod
-    def _positions_from(bal: dict) -> list[dict]:
-        """잔고 응답 → 보유 종목. 파싱은 kiwoom.balance_rows 한 곳에서만 한다.
-
-        symbol/qty/avg 는 RoutedBroker.sync 가 장부를 맞출 때 쓰고, 나머지(현재가·평가금액·
-        평가손익)는 화면이 쓴다. 증권사가 안 준 값은 None 으로 남는다 — 매입가에서
-        되계산해 채우면 손익이 영원히 0 으로 보인다.
-        """
-        from .kiwoom import balance_rows
-        return [{**row, "qty": round_qty(row["symbol"], row["qty"])}
-                for row in balance_rows(bal)]
-
-    def orders(self) -> list[dict]:
-        """오늘 주문 현황(미체결+체결). 주문이 원장에 닿았는지 화면에서 확인하는 용도."""
-        return self.api.orders()
-
-    def summary(self) -> dict:
-        """대시보드용 모의계좌 요약. 같은 잔고 TR을 중복 호출하지 않는다."""
-        from .kiwoom import balance_total
-        bal = self.api.balance()
-        dep = self.api.deposit()
-        cash = _avail(dep)
-        tot = balance_total(bal)
-        # 추정예탁자산이 비면 예수금+평가금액으로 대신한다. 둘 다 없으면 지어내지 않는다.
-        assets = tot["assets"] or ((cash + tot["eval_amount"])
-                                   if tot["eval_amount"] is not None else None)
-        return {"cash": cash, "equity": assets,
-                "pnl": tot["pnl"], "return_pct": tot["return_pct"],
-                "invested": tot["invested"], "eval_amount": tot["eval_amount"],
-                "positions": self._positions_from(bal)}
-
-    def cash(self) -> float:
-        dep = self.api.deposit()
-        node = dep if isinstance(dep, dict) else {}
-        return _avail(node)
-
-    # 접수 직후 원장에 체결이 찍히기까지는 시차가 있다. 지정가는 몇 초로 안 끝나므로
-    # 여기서 오래 기다리지 않는다 — 안 찍혔으면 미체결로 남기고 다음 사이클이 대조한다.
-    CONFIRM_TRIES, CONFIRM_WAIT = 3, 0.7
-
-    def confirm(self, sent: dict, symbol: str, want_qty: float,
-                want_price: float) -> dict:
-        """주문번호로 실제 체결 수량·가격을 읽는다. 모르면 UNKNOWN 이라고 말한다.
-
-        이것이 없으면 접수 응답만 보고 장부를 움직인다 — 지정가가 호가에 닿지도
-        않았는데 보유가 늘고 현금이 빠지고 저널에 FILLED 가 찍혔다. 그 뒤의 모든
-        숫자(주문가능금액·손절선·20% 상한·당일 손익)가 거짓 위에서 계산된다.
-        """
-        ord_no = str(sent.get("ord_no") or "").strip()
-        if not ord_no:
-            return {"filled_qty": 0.0, "fill_price": want_price, "open_qty": want_qty,
-                    "state": "UNKNOWN", "detail": "주문번호가 안 왔다"}
-        last = None
-        for i in range(self.CONFIRM_TRIES):
-            try:
-                rows = [r for r in self.api.orders(symbol) if r["order_no"] == ord_no]
-            except Exception as exc:
-                last = f"{type(exc).__name__}: {str(exc)[:80]}"
-                rows = []
-            if rows:
-                r = rows[0]
-                filled = float(r.get("filled_qty") or 0)
-                open_qty = float(r.get("open_qty") or 0)
-                # 체결가가 비면 체결수량도 못 믿는다 — 지어내지 않는다.
-                px = r.get("filled_price") or (want_price if filled else None)
-                if filled > 0 and not px:
-                    return {"filled_qty": 0.0, "fill_price": want_price,
-                            "open_qty": filled + open_qty, "state": "UNKNOWN",
-                            "detail": f"체결 {filled} 인데 체결가가 없다"}
-                state = ("FILLED" if filled > 0 and open_qty == 0 else
-                         "PARTIALLY_FILLED" if filled > 0 else "ACCEPTED")
-                return {"filled_qty": filled, "fill_price": float(px or want_price),
-                        "open_qty": open_qty, "state": state,
-                        "detail": r.get("state") or ""}
-            if i < self.CONFIRM_TRIES - 1:
-                time.sleep(self.CONFIRM_WAIT)
-        # 주문번호는 받았는데 목록에 없다. 접수는 됐으니 미체결로 본다 — 재주문 금지.
-        return {"filled_qty": 0.0, "fill_price": want_price, "open_qty": want_qty,
-                "state": "ACCEPTED" if last is None else "UNKNOWN",
-                "detail": last or "원장 주문목록에 아직 안 보인다"}
-
-    def send(self, symbol: str, side: str, qty: int, price: float) -> dict:
-        if self.api.mode == "real" and not C.LIVE_TRADING:
-            return {"skipped": "AI_TRADER_LIVE != 1", "venue": self.name,
-                    "symbol": symbol, "side": side, "qty": qty}
-        from .kiwoom import snap_price
-        try:
-            return self.api.order(symbol, side, qty, snap_price(price))
-        except Exception as exc:  # 원장 거절로 랩을 세우지 않는다 — 기록하고 다음 판단으로
-            raise Rejected(f"kiwoom: {exc}") from None
-
-
-# 국내는 키움 키가 있으면 키움, 없으면 토스. 토스 키 하나만으로도 두 시장이 다 돈다.
-VENUES = {"KR": KiwoomVenue if C.have_kiwoom_keys() else TossKRVenue, "US": TossVenue}
+VENUES = {"KR": TossKRVenue, "US": TossVenue}
 
 
 def _settle(broker, venue, sent, symbol, sleeve, side, want_qty, want_price) -> dict:
@@ -818,11 +740,7 @@ def _settle(broker, venue, sent, symbol, sleeve, side, want_qty, want_price) -> 
     확인을 지원하지 않는 창구는 예전처럼 요청대로 넣되 state='ASSUMED' 로
     남긴다. 동작을 바꾸지 않으면서, 확인하지 않은 것을 확인했다고 적지는 않는다.
     """
-    if venue is None:
-        # 로컬 모의원장은 우리가 체결시키므로 즉시체결이 사실이다.
-        actual = {"filled_qty": want_qty, "fill_price": want_price, "open_qty": 0.0,
-                  "state": "FILLED", "detail": "로컬 모의원장"}
-    elif venue.CAN_CONFIRM:
+    if venue.CAN_CONFIRM:
         actual = venue.confirm(sent, symbol, want_qty, want_price)
     else:
         actual = {"filled_qty": want_qty, "fill_price": want_price, "open_qty": 0.0,
@@ -956,58 +874,8 @@ class RoutedBroker(PaperBroker):
                        probe_fill["qty"], price)
 
 
-class HybridMockBroker(PaperBroker):
-    """국내는 키움 모의주문, 해외는 로컬 모의체결을 쓰는 브로커."""
-    mode = "mock:KR=키움+US=paper"
-
-    def __init__(self, **kw):
-        super().__init__(**kw)
-        self.kr = KiwoomVenue() if C.have_kiwoom_keys() and C.KIWOOM_MODE == "demo" else None
-
-    @classmethod
-    def load(cls, path=None):
-        return super().load(path or C.MOCK_STATE)
-
-    def save(self, path=None) -> None:
-        return super().save(path or C.MOCK_STATE)
-
-    def _probe(self) -> PaperBroker:
-        return PaperBroker(
-            cash=dict(self.cash),
-            positions={s: Position(p.symbol, p.sleeve, p.qty, p.avg)
-                       for s, p in self.positions.items()},
-            realized=dict(self.realized), day=self.day,
-            day_start_equity=self.day_start_equity, baseline_day=self.baseline_day,
-            halted=self.halted)
-
-    def buy(self, symbol: str, sleeve: str, qty: float, price: float) -> dict:
-        self._probe().buy(symbol, sleeve, qty, price)
-        sent = None
-        if C.market_of(symbol) == "KR":
-            if self.kr is None:
-                raise Rejected("키움 모의투자 창구가 없다")
-            sent = self.kr.send(symbol, "BUY", qty, price)
-            return _settle(self, self.kr, sent, symbol, sleeve, "BUY", qty, price)
-        return _settle(self, None, {"venue": "해외 로컬 모의원장", "paper": True},
-                       symbol, sleeve, "BUY", qty, price)
-
-    def sell(self, symbol: str, qty: float, price: float) -> dict:
-        probe_fill = self._probe().sell(symbol, qty, price)
-        sent = None
-        if C.market_of(symbol) == "KR":
-            if self.kr is None:
-                raise Rejected("키움 모의투자 창구가 없다")
-            sent = self.kr.send(symbol, "SELL", probe_fill["qty"], price)
-            return _settle(self, self.kr, sent, symbol, None, "SELL",
-                           probe_fill["qty"], price)
-        return _settle(self, None, {"venue": "해외 로컬 모의원장", "paper": True},
-                       symbol, None, "SELL", probe_fill["qty"], price)
-
-
-def make_broker(paper: bool = True, mock: bool = False):
-    """paper=True 면 자체 장부, False 면 시장별로 실제 증권사에 낸다."""
-    if mock:
-        return HybridMockBroker.load()
+def make_broker(paper: bool = True):
+    """paper=True 면 자체 장부, False 면 시장별로 토스에 낸다."""
     if paper:
         return PaperBroker.load()
     return RoutedBroker.load()

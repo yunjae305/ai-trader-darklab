@@ -339,17 +339,18 @@ def quant_measures_but_never_decides():
     assert pack[0]["indicators"]["adx"], "ADX 가 안 실렸다 — OHLC 가 안 넘어온다"
 
 
-def kiwoom_rejects_bad_orders_before_sending():
-    """원장에 가기 전에 걸러야 한다. 호가단위·수량 검증은 invest/kiwoom.py 에서 온 것."""
-    from . import kiwoom as K
-    K._selfcheck()  # 호가단위 표 + 잘못된 주문 조합 거절 (네트워크 없음)
-    assert K.snap_price(70_050) == 70_000, "호가단위 내림이 틀렸다"
+def kr_orders_snap_to_tick_before_sending():
+    """국내 지정가는 호가단위에 맞아야 토스가 받는다. 틀린 가격은 보내기 전에 내림한다."""
+    for price, want in ((1_999, 1_999), (2_003, 2_000), (4_999, 4_995), (19_995, 19_990),
+                        (49_990, 49_950), (70_050, 70_000), (199_900, 199_900),
+                        (499_700, 499_500), (501_500, 501_000)):
+        assert bk.snap_price(price) == want, f"{price} → {bk.snap_price(price)} (기대 {want})"
     try:
         bk.make_broker(paper=False)
     except RuntimeError as exc:
         assert "쓸 수 있는 증권사가 없다" in str(exc), f"엉뚱한 이유로 막혔다: {exc}"
         return  # 키가 하나도 없으면 여기서 막히는 게 맞다
-    assert C.have_kiwoom_keys() or C.have_broker_keys(), "키도 없이 실계좌 브로커가 만들어졌다"
+    assert C.have_broker_keys(), "키도 없이 실계좌 브로커가 만들어졌다"
 
 
 def telegram_commands_cannot_place_orders():
@@ -435,7 +436,7 @@ def telegram_notifies_but_never_orders():
     src = Path(T.__file__).read_text(encoding="utf-8")
     body = src.split('"""', 2)[2]          # 모듈 독스트링은 빼고 코드만 본다
     # 주문번호를 '표시'하는 것과 주문을 '내는' 것은 다르다 — 후자만 막는다.
-    for banned in ("import broker", "from .broker", "from .kiwoom", "import kiwoom",
+    for banned in ("import broker", "from .broker",
                    ".buy(", ".sell(", ".order(", ".send(symbol", "AI_TRADER_LIVE"):
         assert banned not in body, f"알림 모듈이 주문을 낼 수 있다: {banned}"
 
@@ -477,7 +478,7 @@ def every_trade_is_fully_recorded():
     전량 매도는 보유량까지만 나간다. 요청만 적으면 장부 차이를 설명할 수 없다.
     """
     kr = loop._filled({"side": "BUY", "qty": 7, "price": 70_000, "cost": 490_073,
-                       "broker": {"ord_no": "0001234", "venue": "키움증권(demo)",
+                       "broker": {"ord_no": "0001234", "venue": "토스증권(국내)",
                                   "return_code": 0}}, "005930")
     for field in ("status", "filled_qty", "fill_price", "amount", "order_no", "venue"):
         assert kr.get(field) is not None, f"체결 기록에 {field} 가 없다: {kr}"
@@ -495,79 +496,6 @@ def every_trade_is_fully_recorded():
     src = (Path(__file__).parent / "loop.py").read_text(encoding="utf-8")
     assert src.count("_filled(") >= 3, "체결 기록 경로가 _filled 를 안 쓰는 데가 있다"
     assert 'status="FILLED"' not in src, "FILLED 를 _filled 밖에서 직접 적는 곳이 남아 있다"
-
-
-def kiwoom_does_not_burn_its_rate_limit():
-    """유량 제한에 걸리면 계좌·시세·주문이 한꺼번에 죽는다. 두 구멍을 막아 뒀다.
-
-    1) 일봉은 base_dt 를 채워 보낸다. 빈 값이면 원장이 1511(필수 입력 값 없음)로 거절한다.
-    2) 토큰은 프로세스 사이에서 나눠 쓴다. 대시보드와 매매 루프가 각자 발급받으면 429 다.
-    """
-    import time as _time
-    from . import kiwoom as K
-
-    sent = []
-    api = K.Kiwoom(app_key="k", app_secret="s", mode="demo")
-    api._token, api._expires_at = "tok", _time.time() + 600
-    api._post = lambda path, body, **kw: (sent.append((kw.get("api_id"), body))
-                                          or {"stk_dt_pole_chart_qry": []})
-    api.candles("005930")
-    (api_id, body), = sent
-    assert api_id == "ka10081", sent
-    assert body.get("base_dt"), "일봉이 base_dt 없이 나간다 — 원장이 1511 로 거절한다"
-    assert len(body["base_dt"]) == 8 and body["base_dt"].isdigit(), body
-
-    original = K.TOKEN_CACHE
-    with tempfile.TemporaryDirectory() as tmp:
-        K.TOKEN_CACHE = Path(tmp) / "kiwoom_token.json"
-        try:
-            K._save_token("demo:test", "shared-token", _time.time() + 600)
-            fresh = K.Kiwoom(app_key="k", app_secret="s", mode="demo")
-            fresh._cache_id = lambda: "demo:test"
-            fresh._post = lambda *a, **kw: (_ for _ in ()).throw(
-                AssertionError("캐시에 살아있는 토큰이 있는데 또 발급받았다"))
-            assert fresh.token() == "shared-token", "저장된 토큰을 안 쓴다"
-            K._save_token("demo:expired", "old", _time.time() - 1)
-            assert K._load_token("demo:expired") is None, "만료된 토큰을 그대로 쓴다"
-            assert K._load_token("demo:없음") is None
-        finally:
-            K.TOKEN_CACHE = original
-
-
-def account_screen_never_invents_numbers():
-    """계좌 화면은 증권사가 준 값만 적는다.
-
-    한때 현재가 자리에 매입가를, 평가금액 자리에 매입금액을 넣고 손익을 0 으로 적었다.
-    그러면 화면은 언제나 "손익 0원"이라고 단언한다 — 모르는 것을 안다고 말하는 것이다.
-    없는 값은 None 으로 내려가서 화면에 '—' 로 찍혀야 한다.
-    """
-    from . import kiwoom as K
-
-    full = {"acnt_evlt_remn_indv_tot": [
-        {"stk_cd": "A005930", "stk_nm": "삼성전자", "rmnd_qty": "0000000010",
-         "pur_pric": "000000070000", "cur_prc": "+000000068500",
-         "pur_amt": "000000000700000", "evlt_amt": "000000000685000",
-         "evltv_prft": "-000000000015000", "prft_rt": "-000000002.14"}]}
-    row = bk.KiwoomVenue._positions_from(full)[0]
-    assert row["last"] == 68_500, f"현재가를 매입가로 덮었다: {row}"
-    assert row["value"] == 685_000, f"평가금액이 매입금액으로 적혔다: {row}"
-    assert row["pnl"] == -15_000 and row["pnl_pct"] == -2.14, f"손실이 사라졌다: {row}"
-
-    # 증권사가 현재가·평가금액을 안 줬을 때 — 매입가에서 되계산하면 안 된다.
-    bare = bk.KiwoomVenue._positions_from(
-        {"acnt_evlt_remn_indv_tot": [{"stk_cd": "005930", "rmnd_qty": "10",
-                                      "pur_pric": "000000070000"}]})[0]
-    assert bare["avg"] == 70_000, bare
-    for field in ("last", "value", "pnl", "pnl_pct"):
-        assert bare[field] is None, f"{field} 를 지어냈다: {bare[field]!r}"
-
-    total = K.balance_total({"tot_evlt_pl": "-000000000015000", "tot_prft_rt": "-000000002.14"})
-    assert total["pnl"] == -15_000 and total["return_pct"] == -2.14, total
-    assert total["eval_amount"] is None, "안 준 합계를 0 으로 채웠다"
-
-    # 슬리브는 증권사 계좌에 없는 개념이다 — 비율로 쪼개 만들어 내면 안 된다.
-    src = (Path(__file__).parent / "dashboard.py").read_text(encoding="utf-8")
-    assert '"sleeves": {}' in src, "계좌 화면이 슬리브를 지어낸다"
 
 
 def env_file_actually_reaches_config():
@@ -658,12 +586,17 @@ def unfilled_order_does_not_become_a_holding():
             return {"filled_qty": self.filled, "fill_price": want_price,
                     "open_qty": self.open_qty, "state": state, "detail": ""}
 
+    class Routed(bk.RoutedBroker):
+        def __init__(self, **kw):
+            bk.PaperBroker.__init__(self, **kw)
+            self.venues, self.blocked = {}, {}
+
     # 1) 전량 미체결 — 장부가 그대로여야 한다.
-    b = bk.HybridMockBroker.fresh(10_000_000)
-    b.kr = Fake(filled=0, open_qty=10)
+    b = Routed.fresh(10_000_000)
+    b.venues["KR"] = Fake(filled=0, open_qty=10)
     cash_before = dict(b.cash)
     fill = b.buy("005930", "AGGRESSIVE", 7, 100_000)
-    assert b.kr.sent, "주문을 안 보냈다"
+    assert b.venues["KR"].sent, "주문을 안 보냈다"
     assert not b.positions, f"미체결인데 보유가 생겼다: {b.positions}"
     assert b.cash == cash_before, f"미체결인데 현금이 빠졌다: {b.cash} != {cash_before}"
     rec = loop._filled(fill, "005930")
@@ -671,8 +604,8 @@ def unfilled_order_does_not_become_a_holding():
     assert not loop.did_fill(rec), "미체결을 체결로 센다"
 
     # 2) 부분 체결 — 체결된 3 주만 들어가야 한다.
-    b = bk.HybridMockBroker.fresh(10_000_000)
-    b.kr = Fake(filled=3, open_qty=4)
+    b = Routed.fresh(10_000_000)
+    b.venues["KR"] = Fake(filled=3, open_qty=4)
     b.buy("005930", "AGGRESSIVE", 7, 100_000)
     assert b.positions["005930"].qty == 3, f"부분체결이 {b.positions['005930'].qty} 주로 들어갔다"
     rec = loop._filled(b.buy("005930", "AGGRESSIVE", 3, 100_000), "005930")
@@ -681,64 +614,11 @@ def unfilled_order_does_not_become_a_holding():
     # 3) 확인을 못 하는 창구는 요청대로 넣되 확인했다고 적지 않는다.
     class Blind(Fake):
         CAN_CONFIRM = False
-    b = bk.HybridMockBroker.fresh(10_000_000)
-    b.kr = Blind(filled=0, open_qty=0)
+    b = Routed.fresh(10_000_000)
+    b.venues["KR"] = Blind(filled=0, open_qty=0)
     rec = loop._filled(b.buy("005930", "AGGRESSIVE", 5, 100_000), "005930")
     assert rec["status"] == "ASSUMED", rec["status"]
     assert b.positions["005930"].qty == 5, "가정 경로의 동작이 바뀌었다"
-
-
-def watch_price_is_not_served_from_the_candle_cache():
-    """감시용 시세와 전략용 캔들은 신선도 요구가 다르다.
-
-    캔들 캐시(300 초)에서 가격을 꺼내면 3 초마다 봐도 최대 5 분 묵은 값을 본다.
-    손절·익절·킬스위치가 그 5 분 안에 일어나는데 감시가 그것을 못 본다.
-    """
-    from ai_trader import data
-    assert hasattr(data.KiwoomFeed, "quote_price"), "감시용 시세 경로가 없다"
-    assert data.KiwoomFeed.QUOTE_TTL <= 5, f"감시 TTL 이 {data.KiwoomFeed.QUOTE_TTL}초"
-
-    calls = {"candles": 0, "quote": 0}
-
-    class FakeApi:
-        def quote(self, symbol):
-            calls["quote"] += 1
-            return {"buy_fpr_bid": "-247500", "bid_req_base_tm": "143022"}
-
-    f = data.KiwoomFeed.__new__(data.KiwoomFeed)
-    f.api = FakeApi()
-    f._candles, f._quotes = {}, {}
-    import threading
-    f._request_lock = threading.Lock()
-    f._last_request = 0.0
-    f.candles = lambda sym, n=60: calls.__setitem__("candles", calls["candles"] + 1) or [
-        {"close": 999_999.0}]
-
-    px = f.price("005930")
-    assert px == 247_500.0, f"부호를 못 뗐거나 캔들로 갔다: {px}"
-    assert calls["quote"] == 1 and calls["candles"] == 0, calls
-    assert f.price_age("005930") is not None, "가격 나이를 모른다"
-
-    # 호가가 죽으면 캔들로 물러난다 — 0 을 주면 감시가 종목을 건너뛴다.
-    class Dead(FakeApi):
-        def quote(self, symbol):
-            raise RuntimeError("호가 조회 실패")
-    f.api, f._quotes = Dead(), {}
-    assert f.price("005930") == 999_999.0, "호가 실패 시 캔들로 물러나지 않는다"
-
-
-def zero_buying_power_is_not_replaced_by_deposit():
-    """주문가능금액 0 은 유효한 값이다. 예수금으로 대체하면 못 사는 계좌를 살 수 있다고 본다.
-
-    `ord_alow_amt or entr` 가 숫자 0 을 falsy 로 먹었다. 문자열 '0' 은 truthy 라서
-    통과했으므로 같은 계좌가 응답 표기에 따라 다르게 동작했다 — 둘 다 0 이어야 한다.
-    """
-    assert bk._avail({"ord_alow_amt": 0, "entr": 5_000_000}) == 0, "숫자 0 이 예수금으로 바뀐다"
-    assert bk._avail({"ord_alow_amt": "0", "entr": 5_000_000}) == 0, "문자열 0 이 예수금으로 바뀐다"
-    # 필드가 아예 없을 때만 예수금으로 물러난다.
-    assert bk._avail({"entr": 5_000_000}) == 5_000_000
-    assert bk._avail({"ord_alow_amt": "", "entr": 5_000_000}) == 5_000_000
-    assert bk._avail({"ord_alow_amt": 1_234_000, "entr": 5_000_000}) == 1_234_000
 
 
 def synced_account_does_not_invent_a_daily_loss():
@@ -925,10 +805,8 @@ def start_button_cannot_turn_on_live_trading():
     from . import engine as E
     args, mode = E._argv()
     assert args[1:3] == ["-m", "ai_trader.loop"], args
-    if C.LIVE_TRADING and (C.have_broker_keys() or C.have_kiwoom_keys()):
+    if C.LIVE_TRADING and C.have_broker_keys():
         assert "--live" in args, f"실주문 허용인데 모의로 뜬다: {args}"
-    elif C.KIWOOM_MODE == "demo" and C.have_kiwoom_keys():
-        assert "--mock" in args and "--live" not in args, args
     else:
         assert "--live" not in args, f"실주문 차단인데 --live 가 붙었다: {args}"
         assert "--paper" in args, args
@@ -960,15 +838,7 @@ def every_toss_path_exists_in_the_docs():
 
 
 def feeds_follow_the_keys_you_have():
-    """시세는 주문과 같은 창구에서 온다. 키가 한쪽만 있으면 그쪽만 실시세다."""
-    kr_only = data.RoutedFeed(kr=data.SyntheticFeed(), us=None)
-    assert kr_only._feed("005930") is not None, "국내 종목이 국내 창구로 안 간다"
-    assert kr_only._feed("AAPL") is None, "창구도 없는데 해외 종목에 피드를 붙였다"
-    assert kr_only.price("AAPL") == 0.0, "모르는 가격을 0 이 아닌 값으로 지어냈다"
-    assert kr_only.candles("AAPL") == []
-    assert kr_only._feed("깨진표기") is None, "이상한 표기를 추측해서 라우팅했다"
-    assert "KR=키움" in kr_only.source, kr_only.source
-
+    """시세는 주문과 같은 창구(토스)에서 온다. 키가 없으면 합성 시장이다."""
     # 가격 0 인 종목은 주문이 되면 안 된다 — validate 가 걸러야 한다
     b = bk.PaperBroker.fresh(10_000_000)
     out = brain.validate([{"symbol": "005930", "action": "BUY", "sleeve": "STABLE",
@@ -976,12 +846,11 @@ def feeds_follow_the_keys_you_have():
                          b.snapshot({}), {"005930": 0})
     assert out == [], "가격 0 인 종목에 주문이 나갔다"
 
-    if not (C.have_broker_keys() or C.have_kiwoom_keys()):
-        assert data.make_feed(paper=True, live_data=True).source == "synthetic"
+    want = "toss" if C.have_broker_keys() else "synthetic"
+    assert data.make_feed(paper=True, live_data=True).source == want
 
     from . import check as CK
-    for key in ("TOSS_CLIENT_ID", "TOSS_CLIENT_SECRET", "APP_KEY_MOCK", "APP_SECRET_MOCK",
-                "KIWOOM_MODE", "ANTHROPIC_API_KEY", "AI_TRADER_LIVE"):
+    for key in ("TOSS_CLIENT_ID", "TOSS_CLIENT_SECRET", "ANTHROPIC_API_KEY", "AI_TRADER_LIVE"):
         assert key in CK.ENV_TEMPLATE, f".env 안내에 {key} 가 빠졌다"
     assert "AI_TRADER_LIVE=0" in CK.ENV_TEMPLATE, ".env 기본값이 실주문 허용이면 안 된다"
 
@@ -1006,7 +875,7 @@ def sector_comes_from_data_not_from_a_human():
 
 
 def orders_route_by_market():
-    """국내는 키움, 해외는 토스. 잘못 라우팅된 주문은 엉뚱한 계좌에서 체결된다."""
+    """국내·해외 모두 토스지만 창구는 시장별로 갈린다. 잘못 가면 주문 규칙이 틀린다."""
     assert C.market_of("005930") == "KR" and C.market_of("247540") == "KR"
     assert C.market_of("AAPL") == "US" and C.market_of("BRK.B") == "US"
     for bad in ("", "12345", "1234567", "005930.KS", "한국"):
@@ -1021,8 +890,7 @@ def orders_route_by_market():
     # 키가 없는 시장은 조용히 넘어가지 않고 이유를 말해야 한다
     for market, cls in bk.VENUES.items():
         why = cls.unavailable()
-        have = C.have_kiwoom_keys() if cls is bk.KiwoomVenue else C.have_broker_keys()
-        assert bool(why) != have, f"{market} 창구의 가용 판정이 키 상태와 어긋난다: {why!r}"
+        assert bool(why) != C.have_broker_keys(), f"{market} 창구의 가용 판정이 키 상태와 어긋난다: {why!r}"
 
     # 창구가 없는 시장 주문은 장부를 건드리기 전에 막혀야 한다
     class Deaf(bk.RoutedBroker):
@@ -1079,22 +947,14 @@ def market_gate_knows_when_it_is_guessing():
     assert not data.us_session_now(datetime(2026, 9, 16, 16, 0, tzinfo=data.ET)), "미국 마감 뒤 장이 열렸다"
     assert not data.us_session_now(datetime(2026, 9, 16, 15, 1, tzinfo=data.ET),
                                    order_amount=True), "소수점 주문 마감 뒤 주문을 허용했다"
-    assert data.trading_day_from({"result": {"isTradingDay": False}}) is False, "휴장일을 못 읽었다"
-    assert data.trading_day_from({"isOpen": True}) is True
-    # 모르는 응답 형태를 '열림'으로 때려맞히면 휴장일에 주문이 나간다
-    assert data.trading_day_from({"sessions": [{"start": "09:00"}]}) is None, "모르는 형태를 추측했다"
 
 
 def paper_never_trades_on_real_orders():
     synthetic = data.make_feed(paper=True)
     assert synthetic.source == "synthetic" and synthetic.is_open(), "기본 모의는 시뮬레이터여야 한다"
     sim = data.make_feed(paper=True, live_data=True)
-    if C.have_kiwoom_keys():
-        assert sim.source.startswith("routed:KR=키움"), f"키움 시세가 안 잡혔다: {sim.source}"
-        assert ("US=토스" in sim.source) == C.have_broker_keys(), sim.source
-    else:
-        want = "toss" if C.have_broker_keys() else "synthetic"
-        assert sim.source == want, f"모의투자 피드가 {sim.source} (기대: {want})"
+    want = "toss" if C.have_broker_keys() else "synthetic"
+    assert sim.source == want, f"모의투자 피드가 {sim.source} (기대: {want})"
     assert bk.make_broker(paper=True).mode == "paper", "모의투자가 실계좌 브로커를 잡았다"
 
 
@@ -1139,9 +999,8 @@ def toss_token_is_shared_not_fought_over():
 
 
 def toss_alone_trades_both_markets():
-    """토스 키만 넣어도 국내 주문이 나가야 한다. 키움이 없다고 국내를 전부 거절하면
-    기본 유니버스(국내)에서는 아무것도 못 산다."""
-    assert bk.VENUES["KR"] is (bk.KiwoomVenue if C.have_kiwoom_keys() else bk.TossKRVenue)
+    """토스 키 하나로 국내·해외 주문이 다 나가야 한다."""
+    assert bk.VENUES == {"KR": bk.TossKRVenue, "US": bk.TossVenue}
     assert bk.TossKRVenue.market == "KR" and bk.TossKRVenue.CURRENCY == "KRW"
     assert bk.TossVenue.CURRENCY == "USD"
 
@@ -1344,6 +1203,38 @@ def market_is_open_whenever_toss_takes_orders():
     finally:
         data.datetime, C.UNIVERSE = saved_dt, saved_uni
 
+def toss_orders_screen_shows_the_ledger():
+    """주문 현황은 토스 원장 그대로다. 종료된 주문의 남은 수량을 미체결로 세지 않는다."""
+    class Resp:
+        status_code, text = 200, ""
+        def __init__(self, body): self.body = body
+        def json(self): return self.body
+    order = lambda oid, sym, side, st, q, f, px, cur: {
+        "orderId": oid, "symbol": sym, "side": side, "status": st, "quantity": q, "price": px,
+        "currency": cur, "orderedAt": "2026-03-25T09:3%s:00.000+09:00" % oid[-1],
+        "execution": {"filledQuantity": f, "averageFilledPrice": px if f != "0" else None}}
+    pages = {("OPEN", None): {"orders": [order("O1", "005930", "BUY", "PARTIAL_FILLED",
+                                               "10", "4", "70000", "KRW")], "hasNext": False},
+             ("CLOSED", None): {"orders": [order("O2", "AAPL", "SELL", "FILLED",
+                                                 "2", "2", "212.04", "USD")],
+                                "hasNext": True, "nextCursor": "c2"},
+             ("CLOSED", "c2"): {"orders": [order("O3", "005930", "BUY", "PARTIAL_FILLED",
+                                                 "5", "1", "69900", "KRW")], "hasNext": False}}
+    seen = []
+    class Fake:
+        def get(self, url, headers=None, params=None, timeout=None):
+            seen.append(params)
+            return Resp({"result": pages[(params["status"], params.get("cursor"))]})
+    v = bk.TossVenue.__new__(bk.TossVenue)
+    v.session, v._seq, v.token = Fake(), "7", (lambda: "t")
+    rows = {r["order_no"]: r for r in v.orders()}
+    assert len(seen) == 3 and seen[0]["from"] == seen[0]["to"], f"오늘 주문만 다 읽지 않았다: {seen}"
+    assert rows["O1"]["open_qty"] == 6 and rows["O1"]["state"] == "부분체결", rows["O1"]
+    assert rows["O3"]["open_qty"] == 0, "끝난 주문의 남은 수량을 미체결로 셌다"
+    assert rows["O2"]["side"] == "매도" and rows["O2"]["currency"] == "USD", rows["O2"]
+    assert rows["O2"]["filled_price"] == 212.04 and rows["O3"]["filled_price"] == 69_900
+
+
 CHECKS = [
     ("6:4 슬리브 현금은 섞이지 않는다", sleeves_are_separate),
     ("한 종목 20% 상한이 지켜진다", position_cap_holds),
@@ -1365,14 +1256,12 @@ CHECKS = [
     ("벤치마크 없이 초과수익을 안 지어낸다", benchmark_refuses_to_invent_alpha),
     ("이식한 지표 계산이 안 깨졌다", ported_indicators_still_compute_correctly),
     ("퀀트는 측정만 하고 판단 안 한다", quant_measures_but_never_decides),
-    ("키움이 잘못된 주문을 먼저 막는다", kiwoom_rejects_bad_orders_before_sending),
-    ("계좌 화면이 숫자를 안 지어낸다", account_screen_never_invents_numbers),
+    ("국내 주문가를 호가단위에 맞춘다", kr_orders_snap_to_tick_before_sending),
     ("매매 기록에 구멍이 없다", every_trade_is_fully_recorded),
     ("알림은 보내기만 한다", telegram_notifies_but_never_orders),
     ("체결이 장부에서 사라지지 않는다", ledger_survives_a_crash_mid_cycle),
     ("텔레그램 명령은 주문을 못 낸다", telegram_commands_cannot_place_orders),
-    ("키움 유량 제한을 안 태운다", kiwoom_does_not_burn_its_rate_limit),
-    ("국내는 키움·해외는 토스로 갈린다", orders_route_by_market),
+    ("주문이 시장별 창구로 갈린다", orders_route_by_market),
     ("죽은 뉴스 피드를 조용히 안 넘긴다", news_reports_dead_feeds_instead_of_going_quiet),
     ("시작 버튼이 실주문을 못 켠다", start_button_cannot_turn_on_live_trading),
     ("토스 경로가 전부 문서에 있다", every_toss_path_exists_in_the_docs),
@@ -1381,8 +1270,6 @@ CHECKS = [
     (".env 키가 실제로 읽힌다", env_file_actually_reaches_config),
     ("LLM 키 없어도 규칙으로 매매한다", no_llm_key_still_trades_on_rules),
     ("미체결이 보유가 되지 않는다", unfilled_order_does_not_become_a_holding),
-    ("감시 시세를 캔들 캐시에서 꺼내지 않는다", watch_price_is_not_served_from_the_candle_cache),
-    ("0 원 주문가능금액을 예수금으로 안 바꾼다", zero_buying_power_is_not_replaced_by_deposit),
     ("동기화가 없는 당일 손실을 안 지어낸다", synced_account_does_not_invent_a_daily_loss),
     ("정책을 안 읽은 재생은 정책을 승격 못 한다", policy_blind_replay_cannot_promote_a_policy),
     ("손절 뒤 스냅샷을 다시 떠서 넘긴다", stop_loss_refreshes_the_snapshot_it_hands_to_brain),
@@ -1396,6 +1283,7 @@ CHECKS = [
     ("토스로 국장·미장 매수·매도가 끝까지 간다", toss_buys_and_sells_both_markets),
     ("감시가 닫힌 시장 보유를 안 잰다", watch_ignores_holdings_in_a_closed_market),
     ("토스가 주문을 받는 시간외 세션에도 돈다", market_is_open_whenever_toss_takes_orders),
+    ("주문 현황이 토스 원장 그대로다", toss_orders_screen_shows_the_ledger),
 ]
 
 

@@ -252,22 +252,16 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="ai_trader.loop", description="다크랩 매매 루프")
     ap.add_argument("--paper", action="store_true", help="모의 계좌로 실행 (기본값)")
     ap.add_argument("--live", action="store_true",
-                    help="실계좌로 라우팅 — 국내는 키움, 해외는 토스")
-    ap.add_argument("--mock", action="store_true",
-                    help="국내 키움 모의주문 + 해외 로컬 모의원장")
+                    help="실계좌 — 국내·해외 모두 토스로 주문 (AI_TRADER_LIVE=1 필요)")
     ap.add_argument("--live-data", action="store_true",
                     help="모의투자: 페이퍼 계좌 + 토스 실시세 (주문은 안 나간다)")
     ap.add_argument("--once", action="store_true", help="한 사이클만 돌고 종료")
     ap.add_argument("--no-news", action="store_true", help="뉴스 수집 건너뛰기")
     args = ap.parse_args(argv)
 
-    paper = not (args.live or args.mock)
-    broker = bk.make_broker(paper=paper, mock=args.mock)
-    if args.mock:
-        feed = data.RoutedFeed(kr=data.KiwoomFeed(),
-                               us=data.TossFeed() if C.have_broker_keys() else None)
-    else:
-        feed = data.make_feed(paper=paper, live_data=args.live_data)
+    paper = not args.live
+    broker = bk.make_broker(paper=paper)
+    feed = data.make_feed(paper=paper, live_data=args.live_data)
     if args.live:
         # 내부 장부가 실계좌와 어긋나면 가드레일이 허구 위에서 계산된다. 시작 전에 맞춘다.
         try:
@@ -279,8 +273,6 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[darklab] 중단 — {exc}")
             return 1
 
-    if args.mock:
-        print("[darklab] 모의자본 시장 상한: 국내 50% / 해외 50%")
     brain_name = C.brain_name()
     print(f"[darklab] broker={broker.mode} feed={feed.source} brain={brain_name}")
 

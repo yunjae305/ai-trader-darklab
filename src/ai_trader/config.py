@@ -44,7 +44,6 @@ RESEARCH = ROOT / "research"
 LAB = ROOT / "lab"
 POLICY = LAB / "policy.md"
 STATE = LAB / "paper_state.json"
-MOCK_STATE = LAB / "mock_state.json"
 
 # --- 자본 배분: 안정 6 : 공격 4 (사람이 정한 유일한 배분 제약) ---
 SLEEVES: dict[str, float] = {"STABLE": 0.60, "AGGRESSIVE": 0.40}
@@ -85,12 +84,6 @@ TOSS_WS = "wss://openapi-ws.tossinvest.com/ws/v1"
 TOSS_CLIENT_ID = os.getenv("TOSS_CLIENT_ID", "")
 TOSS_CLIENT_SECRET = os.getenv("TOSS_CLIENT_SECRET", "")
 TOSS_ACCOUNT = os.getenv("TOSS_ACCOUNT", "")
-
-# --- 키움증권 REST (국내 주문). 토스와 달리 모의투자 서버가 따로 있다. ---
-KIWOOM_MODE = os.getenv("KIWOOM_MODE", "demo")  # demo=모의투자 / real=실계좌
-_KW_SUFFIX = "" if KIWOOM_MODE == "real" else "_MOCK"
-KIWOOM_KEY = os.getenv(f"APP_KEY{_KW_SUFFIX}", "")
-KIWOOM_SECRET = os.getenv(f"APP_SECRET{_KW_SUFFIX}", "")
 
 # --- DART 전자공시 (재무제표 상세실적) ---
 DART_API_KEY = os.getenv("DART_API_KEY", "")
@@ -140,7 +133,7 @@ MARKETS = ("KR", "US")
 def market_of(symbol: str) -> str:
     """종목이 어느 시장인지. 국내는 6자리 숫자, 해외는 영문 티커다.
 
-    주문이 어느 증권사로 갈지가 여기서 갈린다 — 국내는 키움, 해외는 토스.
+    주문이 어느 토스 창구로 갈지가 여기서 갈린다 — 국내는 TossKRVenue, 해외는 TossVenue.
     모호하면 추측하지 않고 세운다. 잘못 라우팅된 주문은 엉뚱한 계좌에서 체결된다.
     """
     s = (symbol or "").strip().upper()
@@ -149,10 +142,6 @@ def market_of(symbol: str) -> str:
     if re.fullmatch(r"[A-Z][A-Z.\-]{0,9}", s):
         return "US"
     raise ValueError(f"어느 시장인지 알 수 없는 종목 표기: {symbol!r}")
-
-
-def have_kiwoom_keys() -> bool:
-    return bool(KIWOOM_KEY and KIWOOM_SECRET)
 
 
 def have_brain_key() -> bool:

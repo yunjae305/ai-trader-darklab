@@ -31,7 +31,6 @@ from . import (benchmark, brain, broker as bk, config as C, correlation,
 
 WEB = Path(__file__).resolve().parent / "web"
 TOKEN = os.getenv("AI_TRADER_DASH_TOKEN") or secrets.token_urlsafe(9)
-DAY_ANCHOR = C.LAB / "kiwoom_day.json"   # 당일 수익률의 기준점. 증권사는 이걸 주지 않는다.
 
 _cache: dict[str, tuple[float, object]] = {}
 _lock = threading.Lock()
@@ -62,61 +61,8 @@ def _feed():
     return cached("session-feed", 3600, lambda: data.SessionFeed(live, closed))
 
 
-def day_anchor(equity: float) -> float | None:
-    """오늘 처음 본 계좌 평가액. 증권사는 '당일 수익률'을 주지 않는다 — 직접 기준점을 잡는다.
-
-    키움이 주는 tot_prft_rt 는 매입가 대비 **누적** 수익률이다. 그것을 당일 손익이라고
-    적으면 거짓말이 되므로, 당일은 우리가 관측한 첫 평가액으로만 계산한다.
-    """
-    if equity <= 0:
-        return None
-    today = datetime.now(data.KST).strftime("%Y-%m-%d")
-    try:
-        saved = json.loads(DAY_ANCHOR.read_text(encoding="utf-8"))
-    except Exception:
-        saved = {}
-    if saved.get("date") == today and float(saved.get("equity") or 0) > 0:
-        return float(saved["equity"])
-    DAY_ANCHOR.parent.mkdir(parents=True, exist_ok=True)
-    DAY_ANCHOR.write_text(json.dumps({"date": today, "equity": equity}, ensure_ascii=False),
-                          encoding="utf-8")
-    return equity
-
-
 def lab_state() -> dict:
-    """상단 계좌 현황. demo에서는 키움 모의계좌가 원본이다.
-
-    계좌가 말해준 값만 적는다. 현재가·평가금액·평가손익은 증권사가 주는 것이고,
-    슬리브(안정/공격)는 실계좌에 없는 개념이라 지어내지 않고 비워 둔다.
-    """
-    if C.KIWOOM_MODE == "demo" and C.have_kiwoom_keys():
-        account = cached("account", 30, account_state)
-        row = account.get("markets", {}).get("KR", {})
-        if not row.get("unavailable"):
-            cash, equity = float(row.get("cash") or 0), float(row.get("equity") or 0)
-            start = day_anchor(equity)
-            day_pct = round((equity - start) / start * 100, 2) if start else None
-            return {
-                "mode": "kiwoom-demo", "source": "kiwoom-mock",
-                "market_open": data.KiwoomFeed().is_open(),
-                "market_label": "키움 모의투자 · " + (
-                    f"장 운영중 ({data.session_label()})" if data.session_now() else "장 마감"),
-                "equity": round(equity), "cash": round(cash),
-                "day_start_equity": round(start) if start else None,
-                "day_return_pct": day_pct,
-                "total_return_pct": row.get("return_pct"), "pnl_amount": row.get("pnl"),
-                "invested": row.get("invested"), "eval_amount": row.get("eval_amount"),
-                "halted": False,
-                # 슬리브는 증권사 계좌에 없다. 비율로 쪼개 만들어 내면 화면이 거짓말을 한다.
-                "sleeves": {},
-                "sleeves_unavailable": "슬리브(안정6:공격4)는 자체 장부의 개념이다 — 증권사 계좌에는 없다",
-                "positions": [{"symbol": p["symbol"], "name": p.get("name") or p["symbol"],
-                               "qty": p["qty"], "avg_price": p["avg"],
-                               "last_price": p.get("last"), "unrealized_pct": p.get("pnl_pct"),
-                               "unrealized_pnl": p.get("pnl"),
-                               "value": p.get("value"), "sleeve": "계좌"}
-                              for p in row.get("positions", [])],
-            }
+    """상단 현황 — 자체 장부(PaperBroker)와 실시세로 계산한다."""
     broker = bk.PaperBroker.load()
     feed = _feed()
     try:
@@ -294,8 +240,7 @@ def radar() -> dict:
 
 
 def portfolio() -> dict:
-    state = C.MOCK_STATE if C.KIWOOM_MODE == "demo" else C.STATE
-    broker = bk.PaperBroker.load(state)
+    broker = bk.PaperBroker.load()
     feed = _feed()
     prices = feed.prices(C.UNIVERSE)
     snap = broker.snapshot(prices)
@@ -352,30 +297,17 @@ CURRENCY = {"KR": "원", "US": "$"}
 
 
 def account_state() -> dict:
-    """대시보드에 표시할 증권사 계좌 — 조회만 한다. 주문은 이 경로로 나가지 않는다.
-
-    키움 모의 키가 있고 KIWOOM_MODE=demo 인 동안에는 키움 모의계좌만 표시한다. 그 밖에는
-    시장별 창구(VENUES)의 실계좌를 보여준다 — 토스 키만 넣었으면 토스 계좌가 보인다.
-    """
-    # 키움 모의 키가 있어야 모의 화면이다. 토스 키만 넣은 사람에게 빈 키움 칸만 보이면
-    # 내 계좌를 볼 방법이 없다 — engine._argv 가 모의로 뜨는 조건과 같게 맞춘다.
-    mock = C.KIWOOM_MODE == "demo" and C.have_kiwoom_keys()
-    venues = {"KR": bk.KiwoomVenue} if mock else bk.VENUES
-    out = {"markets": {}, "mode": "mock" if mock else "live",
-           "generated_at": time.strftime("%Y-%m-%d %H:%M:%S")}
-    for market, cls in venues.items():
+    """대시보드에 표시할 토스 계좌 — 조회만 한다. 주문은 이 경로로 나가지 않는다."""
+    out = {"markets": {}, "mode": "live", "generated_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+    for market, cls in bk.VENUES.items():
         why = cls.unavailable()
         if why:
             out["markets"][market] = {"unavailable": why, "venue": cls.name}
             continue
         try:
             venue = cls()
-            if mock and hasattr(venue, "summary"):
-                summary = venue.summary()
-                rows, cash = summary["positions"], summary["cash"]
-            else:
-                summary = {}
-                rows, cash = venue.positions(), venue.cash()
+            summary = {}
+            rows, cash = venue.positions(), venue.cash()
         except Exception as exc:
             out["markets"][market] = {"venue": cls.name,
                                       "unavailable": f"{type(exc).__name__}: {str(exc)[:160]}"}
@@ -399,17 +331,16 @@ def orders_state() -> dict:
     장부(decisions 기록)는 우리가 적은 것이고, 이건 증권사 원장이 말하는 것이다.
     둘이 어긋나면 어긋난 대로 보여야 한다 — 그래서 한쪽으로 합치지 않는다.
     """
-    if not (C.KIWOOM_MODE == "demo" and C.have_kiwoom_keys()):
-        return {"rows": [], "unavailable": f"키움 모의투자 계좌가 아니다 (KIWOOM_MODE={C.KIWOOM_MODE})"}
-    why = bk.KiwoomVenue.unavailable()
+    why = bk.TossVenue.unavailable()
     if why:
         return {"rows": [], "unavailable": why}
     try:
-        venue = bk.KiwoomVenue()
-        return {"rows": venue.orders(), "venue": venue.name,
-                "generated_at": time.strftime("%H:%M:%S")}
+        rows = bk.TossVenue().orders()
     except Exception as exc:
         return {"rows": [], "unavailable": f"{type(exc).__name__}: {str(exc)[:160]}"}
+    for r in rows:
+        r["name"] = data.NAMES.get(r["symbol"], r["symbol"])
+    return {"rows": rows, "venue": "토스증권", "generated_at": time.strftime("%H:%M:%S")}
 
 
 def financials(symbol: str) -> dict:

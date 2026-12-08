@@ -47,6 +47,12 @@ def _won(v) -> str:
     return "—" if v is None else f"{round(float(v)):,}원"
 
 
+def _price(r: dict) -> str:
+    """주문가. 해외는 달러로 온다 — 원으로 찍지 않는다."""
+    v = r.get("order_price")
+    return f"${float(v):.2f}" if v is not None and r.get("currency") == "USD" else _won(v)
+
+
 def _pct(v) -> str:
     return "—" if v is None else f"{float(v):+.2f}%"
 
@@ -92,7 +98,7 @@ def cmd_orders() -> str:
     for r in rows[:15]:
         out.append(f"{r.get('side') or ''} {r.get('name') or r.get('symbol')} "
                    f"[{r.get('state') or ''}]\n"
-                   f"  주문 {r.get('order_qty')}주 @ {_won(r.get('order_price'))}\n"
+                   f"  주문 {r.get('order_qty')}주 @ {_price(r)}\n"
                    f"  체결 {r.get('filled_qty')}주 · 미체결 {r.get('open_qty')}주\n"
                    f"  번호 {r.get('order_no') or '—'}")
     return "\n".join(out)

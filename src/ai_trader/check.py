@@ -104,8 +104,7 @@ def _venue(market: str) -> list[tuple[str, str, str]]:
     except Exception as exc:
         rows.append((NO, f"{market} 잔고",
                      f"{type(exc).__name__}: {str(exc)[:120]} — 실매매는 여기서 막힌다"))
-    live = "나감" if (market == "KR" and getattr(venue, "api", None)
-                    and venue.api.mode == "demo") or C.LIVE_TRADING else "안 나감"
+    live = "나감" if C.LIVE_TRADING else "안 나감"
     rows.append((WARN, f"{market} 실주문", f"{live} (AI_TRADER_LIVE={'1' if C.LIVE_TRADING else '0'})"))
     return rows
 
@@ -164,7 +163,7 @@ AI_TRADER_RESEARCH_MODEL=claude-opus-5
 AI_TRADER_CODEX_MODEL=
 AI_TRADER_BRAIN_TIMEOUT=240
 
-# --- 토스증권 Open API (해외 주문 + 국내·해외 시세) ---
+# --- 토스증권 Open API (국내·해외 주문 + 시세) ---
 # WTS 로그인 > 설정 > Open API 에서 발급. 같은 화면의 '허용 IP 관리'에 이 PC 의 IP 도 등록해야 한다.
 TOSS_CLIENT_ID=
 TOSS_CLIENT_SECRET=
@@ -181,17 +180,7 @@ DART_API_KEY=
 TELEGRAM_BOT_TOKEN=
 TELEGRAM_CHAT_ID=
 
-# --- 키움증권 REST (국내 주문 + 국내 시세) ---
-# demo = mockapi.kiwoom.com (모의투자, 돈 안 걸림) / real = api.kiwoom.com
-KIWOOM_MODE=demo
-APP_KEY_MOCK=
-APP_SECRET_MOCK=
-# 실계좌용 (KIWOOM_MODE=real 일 때만 읽는다)
-APP_KEY=
-APP_SECRET=
-
 # --- 실주문 스위치. 1 이어야만 돈이 걸리는 주문이 나간다 ---
-# 키움 demo 는 이 값과 무관하게 나간다 (모의투자 서버라 돈이 안 걸린다).
 AI_TRADER_LIVE=0
 
 # --- 선택 ---

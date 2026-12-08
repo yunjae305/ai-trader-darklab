@@ -41,8 +41,7 @@ python3 -m ai_trader.dashboard --lan     # 폰에서 보는 대시보드
 
 | 넣는 것 | 없으면 |
 |---|---|
-| `TOSS_CLIENT_ID` / `TOSS_CLIENT_SECRET` | 해외 주문 불가 · 시세가 합성으로 |
-| `APP_KEY_MOCK` / `APP_SECRET_MOCK` (키움 모의) | 국내 주문은 토스로 (토스 키도 없으면 불가) |
+| `TOSS_CLIENT_ID` / `TOSS_CLIENT_SECRET` | 국내·해외 주문 불가 · 시세가 합성으로 |
 | `DART_API_KEY` | 국내 종목 상세실적을 못 봄 |
 | `ANTHROPIC_API_KEY` | Claude CLI, 이어서 Codex CLI 사용; 둘 다 없으면 퀀트 점수로 매매 |
 
@@ -67,9 +66,6 @@ Claude CLI가 있으면 라이브 판단과 오토리서치 정책 제안을 맡
 | `TOSS_CLIENT_ID` / `TOSS_CLIENT_SECRET` | 토스 시세·주문 | 합성 시장으로 대체 |
 | `TOSS_ACCOUNT` | 사용할 토스 `accountSeq` | 계좌 목록 첫 항목 자동 선택 |
 | `DART_API_KEY` | 국내 종목 6개년 재무제표 | 상세실적에 이유와 함께 미연결 표시 |
-| `KIWOOM_MODE` (`demo`/`real`) | 키움 모의투자 / 실계좌 | `demo` |
-| `APP_KEY_MOCK` / `APP_SECRET_MOCK` | 키움 모의투자 키 | 국내 주문 거절 |
-| `APP_KEY` / `APP_SECRET` | 키움 실계좌 키 (`KIWOOM_MODE=real` 일 때만) | 국내 주문 거절 |
 | `AI_TRADER_FETCH_WORKERS` | 관측 팩 병렬 조회 수 (기본 8) | 8 |
 | `GS_QUANT_PATH` | gs-quant 소스 경로 (선택) | stdlib 로 같은 값 계산 |
 | `AI_TRADER_LIVE=1` | 실계좌 주문 허용 | 실주문 안 나감 |
@@ -84,7 +80,7 @@ python3 -m ai_trader.selfcheck                 # 자체 점검 전체
 python3 -m ai_trader.loop --paper --once       # 한 사이클: 관측 → 판단 → 집행 → 기록
 python3 -m ai_trader.loop --paper              # 무인 연속 운용 (15분 주기, 합성 시장)
 python3 -m ai_trader.loop --paper --live-data  # 모의투자: 토스 실시세 + 페이퍼 계좌
-python3 -m ai_trader.loop --live --live-data   # 실계좌 라우팅: 국내→키움, 해외→토스
+python3 -m ai_trader.loop --live --live-data   # 실계좌: 국내·해외 모두 토스
 python3 -m ai_trader.benchmark               # S&P500 지수 수집 (초과수익 계산용)
 python3 -m ai_trader.backtest --days 30      # 한 달 운용 (기본: 내려받은 실제 일봉)
 python3 -m ai_trader.backtest --days 30 --source synthetic   # 랜덤워크 = 배선 점검용
@@ -102,7 +98,7 @@ python3 -m ai_trader.walkforward --train-years 3 --blind-years 1 --live-years 1
 ## 모의투자
 
 토스증권 OpenAPI 에는 모의투자 서버가 없다. 실계좌용 엔드포인트 하나뿐이다.
-**키움증권 REST 에는 있다** (`mockapi.kiwoom.com`). 그래서 모의투자 경로가 두 가지다.
+그래서 모의투자는 실시세 + 자체 장부로 한다 — 주문은 나가지 않는다.
 
 | 실행 | 시세 | 계좌 | 주문 |
 |---|---|---|---|
@@ -112,27 +108,23 @@ python3 -m ai_trader.walkforward --train-years 3 --blind-years 1 --live-years 1
 
 `--live-data` 는 시세 조회 토큰만 쓴다 — 주문 API 를 아예 부르지 않으므로 키가 새어도 체결되지 않는다.
 
-### 주문은 시장마다 다른 증권사로 간다
+### 주문은 토스로 간다 — 창구만 시장별로 갈린다
 
 | 종목 | 시장 | 창구 | 돈이 걸리나 |
 |---|---|---|---|
-| `005930` (6자리 숫자) | KR | **키움증권** (키움 키가 있을 때) | `KIWOOM_MODE=demo` 면 **안 걸림** (모의투자 서버) |
-| `005930` (6자리 숫자) | KR | **토스증권** (키움 키가 없을 때) | 걸림 — `AI_TRADER_LIVE=1` 이어야 나간다 |
+| `005930` (6자리 숫자) | KR | **토스증권(국내)** — 정수 수량 · 호가단위 지정가 | 걸림 — `AI_TRADER_LIVE=1` 이어야 나간다 |
 | `AAPL` (영문 티커) | US | **토스증권** | 걸림 — 토스는 모의투자 서버가 없다 |
 
 `RoutedBroker` 가 종목마다 창구를 고른다. 회계·가드레일(슬리브·20% 상한·손절 -15%·킬스위치)은
 창구와 무관하게 `PaperBroker` 가 그대로 강제하고, 통과한 주문만 증권사로 나간다.
 
-- 키움 `demo` 주문은 돈이 걸리지 않으므로 `AI_TRADER_LIVE` 없이 나간다. `real` 은 있어야 나간다.
 - 토스 주문은 언제나 `AI_TRADER_LIVE=1` 이 있어야 나간다.
 - 토스 주문도 접수 뒤 `GET /api/v1/orders/{orderId}` 로 **실제 체결 수량·평균가**를 읽어 그만큼만 장부에 넣는다.
   미체결로 남은 지정가는 장이 다시 열릴 때 `sync()` 가 원장과 맞춘다.
 - 토스는 클라이언트당 토큰 하나만 살린다. 루프·대시보드·봇이 `lab/toss_token.json` 하나를 같이 쓴다.
 - **키가 없는 시장의 주문은 거절된다.** 조용히 넘어가지 않는다 — 안 나간 주문을 체결된 것처럼
-  장부에 적으면 그 뒤 모든 숫자가 거짓말이 된다. 한 시장 키만 있으면 그 시장만 돈다.
-- **시세도 주문과 같은 창구에서 받는다.** 토스는 국내·해외를 다 주므로 토스 키만 있으면 토스
-  하나로 끝나고, 둘 다 있으면 국내는 키움(`ka10081` 수정주가 일봉)·해외는 토스로 갈린다.
-  키움 키만 있으면 국내만 실시세이고 해외 종목은 가격 0 이 되어 주문이 만들어지지 않는다.
+  장부에 적으면 그 뒤 모든 숫자가 거짓말이 된다.
+- **시세도 토스에서 받는다.** 국내·해외를 다 주므로 토스 키 하나로 끝난다.
 
 기본 유니버스는 국내 20종목이다. `AI_TRADER_UNIVERSE` 에 영문 티커를 섞으면 해외도 같이 본다
 (예: `AI_TRADER_UNIVERSE=005930,000660,AAPL,NVDA`). 무엇을 살지는 여전히 brain 이 정한다.
@@ -145,7 +137,6 @@ KRX+NXT 통합 08:00~20:00, 미장은 데이마켓·프리·정규·애프터. �
 장 마감 중의 가격은 전일 종가라서, 그걸 판단에 먹이면 있지도 않은 매매를 만들어낸다.
 
 달력 API 를 못 읽으면 정규장 시각과 요일로 물러난다 — 이때는 **공휴일을 못 거른다**.
-(키움 시세 경로는 여전히 `AI_TRADER_KR_SESSIONS` 의 KRX 세션만 쓴다.)
 합성 시장(`--paper` 단독)에는 주말이 없다. 언제든 돈다.
 
 ## 지표와 퀀트 점수 — 측정이지 판단이 아니다
@@ -162,7 +153,6 @@ KRX+NXT 통합 08:00~20:00, 미장은 데이마켓·프리·정규·애프터. �
 | `indicators.py` | RSI·MACD·볼린저·ADX·OBV·정배열·거래량 급증·매물대 공백 | `invest/signals.py` |
 | `quant.py` | 5요소 × 20점 = 0~100. 추세(trend)·눌림목(dip) 두 관점 | `invest/quant.py` (판단부 제거) |
 | `correlation.py` | 보유 종목 상관계수·덩어리·집중도. gs-quant 있으면 사용 | `invest/portfolio.py` (매수 차단부 제거) |
-| `kiwoom.py` | 키움 REST 국내주식 주문 + 호가단위 검증 | `invest/kiwoom.py` |
 
 selfcheck 가 이 경계를 지킨다 — 관측 팩 전체를 재귀로 훑어 `verdict`·`buy`·`sell`·`action`·
 `recommendation`·`order` 키가 하나라도 있으면 실패한다. (`macd.signal` 은 지표 선 이름이라 예외다.)
@@ -199,7 +189,7 @@ stdlib 만 쓴다 — 빌드 도구도 프레임워크도 CDN 도 없다. 실행
 |---|---|---|
 | Command | 라이브 데스크(평가·손익·예수금·포지션), 가드레일, 전략별 성과, 지수·환율, AI 판단과 근거, 뉴스, 인시던트 | `lab/paper_state.json`, `research/{cycles,decisions,backtests,incidents}.jsonl`, `benchmark.quotes()`, `data.news()` |
 | Radar | 퀀트 점수 순위 + 지표(RSI·정배열·ADX·매물대), 길게 눌러 DART 상세실적 | `data.observe()`, OpenDART |
-| Portfolio | 증권사 실계좌 조회, 슬리브별 자체 장부, 상관관계, **실시간 거래 기록**(체결·거부·손절) | 토스·키움 잔고 API, `paper_state.json`, `decisions.jsonl`, `correlation` |
+| Portfolio | 증권사 실계좌 조회, 슬리브별 자체 장부, 상관관계, **실시간 거래 기록**(체결·거부·손절) | 토스 잔고·주문 API, `paper_state.json`, `decisions.jsonl`, `correlation` |
 | Control | 연결 점검, 사람이 정한 경계, 유니버스 | `check.describe()`, `config` |
 
 거래 기록은 체결(`FILLED`)·거부(`REJECTED`)·오류(`ERROR`)를 한 타임라인에 담고, 손절

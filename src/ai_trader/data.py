@@ -9,7 +9,6 @@ from __future__ import annotations
 import math
 import os
 import random
-import threading
 import time
 from concurrent import futures
 from dataclasses import dataclass
@@ -24,16 +23,15 @@ KST = timezone(timedelta(hours=9))
 ET = ZoneInfo("America/New_York")
 # KRX 세션 (KST 기준 분). 2026-09-14 애프터마켓이 신설되면서 같은 날
 # 기존 시간외단일가(16:00~18:00, 10분 단일가)는 폐지됐다.
-# NXT 는 여기 없다 — 주문 경로가 kiwoom.Kiwoom(exchange="KRX") 로 고정이라
-# 넥스트레이드 세션(08:00~08:50 / 15:40~20:00)으로는 주문이 나가지 않는다.
+# 평소의 장 판정은 토스 장 운영 달력(calendar_sessions)이 한다. 이 표는 달력을
+# 못 읽었을 때 물러나는 자리와 화면의 세션 이름에만 쓴다.
 KRX_SESSIONS = {
     "pre_close": (8 * 60 + 30, 8 * 60 + 40),    # 장전 시간외종가 — 전일 종가
     "regular": (9 * 60, 15 * 60 + 30),          # 정규장
     "post_close": (15 * 60 + 40, 16 * 60),      # 장후 시간외종가 — 당일 종가
     "after": (16 * 60, 20 * 60),                # 애프터마켓 — 2026-09-14 신설
 }
-# 어느 세션에 주문을 낼지. 기본은 정규장만 — 모의투자 서버가 연장세션 주문을
-# 받는지 확인되지 않았다. 실제로 받는 것을 확인한 뒤에 넓힌다.
+# 달력을 못 읽었을 때 국장을 연 것으로 볼 세션. 모를 때는 좁게 — 기본은 정규장만.
 KR_SESSIONS = tuple(s.strip() for s in
                     os.getenv("AI_TRADER_KR_SESSIONS", "regular").split(",") if s.strip())
 _unknown = set(KR_SESSIONS) - set(KRX_SESSIONS)
@@ -81,20 +79,6 @@ def us_session_now(now: datetime | None = None, order_amount: bool = False) -> b
     now = now.astimezone(ET) if now is not None else datetime.now(ET)
     end = 15 * 60 if order_amount else SESSION_ET[1]
     return SESSION_ET[0] <= now.hour * 60 + now.minute < end
-
-
-def trading_day_from(body) -> bool | None:
-    """장 운영 정보에서 '오늘 개장일인가'만 뽑는다. 모르는 형태면 None — 추측하지 않는다."""
-    node = body.get("result", body) if isinstance(body, dict) else body
-    if isinstance(node, list):
-        node = node[0] if node else {}
-    if not isinstance(node, dict):
-        return None
-    for key in ("isTradingDay", "tradingDay", "isOpen", "open", "opened"):
-        v = node.get(key)
-        if isinstance(v, bool):
-            return v
-    return None
 
 
 TOSS_SESSIONS = ("dayMarket", "preMarket", "regularMarket", "afterMarket")
@@ -322,163 +306,6 @@ def news(symbol: str, limit: int = 4, ttl: int = 900) -> list[dict]:
     return news_feed.for_symbol(symbol, NAMES.get(symbol, symbol), limit=limit, ttl=ttl)
 
 
-@dataclass
-class KiwoomFeed:
-    """키움 국내 일봉. 주문과 같은 창구에서 시세도 받는다 (ka10081)."""
-    source = "kiwoom"
-
-    def __post_init__(self):
-        from .kiwoom import Kiwoom
-        self.api = Kiwoom()
-        self._candles: dict[str, tuple[float, list[dict]]] = {}
-        self._quotes: dict[str, tuple[float, float, str]] = {}
-        self._request_lock = threading.Lock()
-        self._last_request = 0.0
-
-    def candles(self, symbol: str, n: int = 60) -> list[dict]:
-        cached = self._candles.get(symbol)
-        if cached and time.time() - cached[0] < 300 and len(cached[1]) >= n:
-            return cached[1][-n:]
-        # ka10081은 모의 API의 호출 한도가 낮다. 병렬 관측도 이 구간에서는 직렬화한다.
-        with self._request_lock:
-            cached = self._candles.get(symbol)
-            if cached and time.time() - cached[0] < 300 and len(cached[1]) >= n:
-                return cached[1][-n:]
-            wait = 1.05 - (time.monotonic() - self._last_request)
-            if wait > 0:
-                time.sleep(wait)
-            for attempt in range(3):
-                try:
-                    rows = self.api.candles(symbol, max(n, 60))
-                    break
-                except Exception as exc:
-                    if "429" not in str(exc) or attempt == 2:
-                        raise
-                    time.sleep(1.2 * (attempt + 1))
-            self._last_request = time.monotonic()
-            self._candles[symbol] = (time.time(), rows)
-            return rows[-n:]
-
-    # 감시용 시세는 전략용 캔들과 신선도 요구가 다르다. 캔들은 지표를 만드는 것이라
-    # 5 분 캐시로 충분하지만, 손절·익절·킬스위치는 그 5 분 안에 일어난다 —
-    # 같은 캐시에서 가격을 꺼내면 3 초마다 봐도 최대 5 분 묵은 값을 본다.
-    QUOTE_TTL = 2.0
-
-    def quote_price(self, symbol: str) -> tuple[float, str]:
-        """지금 팔면 받는 값(최우선 매수호가)과 원장이 찍은 호가 기준시간.
-
-        최종가 대신 매수호가를 쓴다 — 보유를 정리할 때 실제로 닿는 값이 그것이고,
-        손절선을 스프레드만큼 낙관적으로 보지 않게 된다. 읽지 못하면 (0, "") 다.
-        """
-        from .kiwoom import num
-        cached = self._quotes.get(symbol)
-        if cached and time.time() - cached[0] < self.QUOTE_TTL:
-            return cached[1], cached[2]
-        with self._request_lock:
-            cached = self._quotes.get(symbol)
-            if cached and time.time() - cached[0] < self.QUOTE_TTL:
-                return cached[1], cached[2]
-            try:
-                q = self.api.quote(symbol)
-            except Exception:
-                return 0.0, ""
-            # 부호는 전일 대비 방향이지 음수 가격이 아니다 — num 이 떼어낸다.
-            px = num(q.get("buy_fpr_bid")) or num(q.get("sel_fpr_bid")) or 0.0
-            at = str(q.get("bid_req_base_tm") or "")
-            self._quotes[symbol] = (time.time(), float(px), at)
-            return float(px), at
-
-    def price(self, symbol: str) -> float:
-        px, _ = self.quote_price(symbol)
-        if px > 0:
-            return px
-        # 호가를 못 읽었으면 캔들로 물러난다. 다만 그것은 최대 5 분 묵은 값이다 —
-        # 0 을 돌려주면 감시가 종목을 통째로 건너뛰므로, 묵은 값이라도 주고 밝힌다.
-        c = self.candles(symbol, 60)
-        return c[-1]["close"] if c else 0.0
-
-    def price_age(self, symbol: str) -> float | None:
-        """이 가격이 몇 초 전 것인가. 모르면 None."""
-        cached = self._quotes.get(symbol)
-        return None if not cached else round(time.time() - cached[0], 2)
-
-    def prices(self, symbols: list[str]) -> dict[str, float]:
-        return {s: self.price(s) for s in symbols}
-
-    def advance(self) -> bool:
-        return False
-
-    def is_open(self, market: str | None = None) -> bool:
-        # 키움에는 휴장일 조회 TR 이 없다 — 요일로 대체하므로 공휴일은 못 거른다.
-        if market not in (None, "KR"):
-            return False
-        now = datetime.now(KST)
-        return session_now(now) and now.weekday() < 5
-
-    def is_open_for(self, symbol: str) -> bool:
-        return C.market_of(symbol) == "KR" and self.is_open()
-
-
-@dataclass
-class RoutedFeed:
-    """시세도 주문과 같은 증권사에서 받는다 — 국내는 키움, 해외는 토스.
-
-    한쪽 키만 있으면 그쪽 시장만 실시세다. 없는 쪽은 0 을 주고, 0 인 종목은
-    brain.validate 가 걸러낸다 — 모르는 가격으로 주문을 만들지 않는다.
-    """
-    kr: object = None
-    us: object = None
-    source: str = "routed"
-
-    def __post_init__(self):
-        have = [n for n, f in (("KR=키움", self.kr), ("US=토스", self.us)) if f is not None]
-        self.source = ("routed:" + "+".join(have)) if have else "routed:none"
-
-    def _feed(self, symbol: str):
-        try:
-            return self.kr if C.market_of(symbol) == "KR" else self.us
-        except ValueError:
-            return None
-
-    def candles(self, symbol: str, n: int = 60) -> list[dict]:
-        f = self._feed(symbol)
-        return f.candles(symbol, n) if f is not None else []
-
-    def price(self, symbol: str) -> float:
-        f = self._feed(symbol)
-        return f.price(symbol) if f is not None else 0.0
-
-    def prices(self, symbols: list[str]) -> dict[str, float]:
-        groups: list[tuple[object, list[str]]] = []
-        for s in symbols:
-            f = self._feed(s)
-            if f is not None:
-                hit = next((names for known, names in groups if known is f), None)
-                if hit is None:
-                    hit = []
-                    groups.append((f, hit))
-                hit.append(s)
-        out = {s: 0.0 for s in symbols}
-        for f, names in groups:
-            out.update(f.prices(names))
-        return out
-
-    def advance(self) -> bool:
-        return False
-
-    def is_open(self) -> bool:
-        markets = {C.market_of(s) for s in C.UNIVERSE}
-        return (("KR" in markets and self.kr is not None and self.kr.is_open("KR")) or
-                ("US" in markets and self.us is not None and self.us.is_open("US")))
-
-    def is_open_for(self, symbol: str) -> bool:
-        f = self._feed(symbol)
-        if f is None:
-            return False
-        method = getattr(f, "is_open_for", None)
-        return method(symbol) if method else f.is_open()
-
-
 def feed_open_for(feed, symbol: str) -> bool:
     """종목 시장이 지금 주문 가능한지 피드별 공통 방식으로 묻는다."""
     method = getattr(feed, "is_open_for", None)
@@ -523,18 +350,11 @@ class SessionFeed:
 def make_feed(paper: bool = True, live_data: bool = False):
     """모의투자 = 페이퍼 회계 + 실시세. live_data 가 그 조합을 만든다.
 
-    시세는 주문과 같은 창구에서 받는다. 토스는 국내·해외를 다 주므로 토스 키만 있으면
-    토스 하나로 끝나고, 키움 키만 있으면 국내만 실시세다(해외는 창구가 없다).
+    시세는 주문과 같은 토스에서 받는다 (국내·해외). 키가 없으면 합성 시장이다.
     """
     if paper and not live_data:
         return SyntheticFeed()
-    toss = TossFeed() if C.have_broker_keys() else None
-    kiwoom = KiwoomFeed() if C.have_kiwoom_keys() else None
-    if toss is not None and kiwoom is None:
-        return toss
-    if kiwoom is not None:
-        return RoutedFeed(kr=kiwoom, us=toss)
-    return SyntheticFeed()
+    return TossFeed() if C.have_broker_keys() else SyntheticFeed()
 
 
 def observe(feed, symbols: list[str], with_news: bool = True,
