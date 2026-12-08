@@ -1197,6 +1197,102 @@ def toss_fills_are_read_from_the_ledger():
     c = venue("FILLED", 10, "70100").confirm({}, "005930", 10, 70_000)
     assert c["state"] == "UNKNOWN", "주문번호도 없이 체결을 확인했다"
 
+
+def toss_buys_and_sells_both_markets():
+    """토스 하나로 국장·미장 매수·매도가 주문 본문 → 체결 확인 → 장부까지 끝까지 간다."""
+    class Resp:
+        def __init__(self, body, code=200): self.body, self.status_code, self.text = body, code, ""
+        def json(self): return self.body
+        def raise_for_status(self): pass
+
+    class FakeToss:
+        """주문은 접수 즉시 전량 체결된 것으로 답한다. 지정가는 그 가격, 금액주문은 그 금액만큼."""
+        def __init__(self): self.orders, self.headers = {}, []
+        def post(self, url, headers=None, json=None, timeout=None):
+            self.headers.append(headers)
+            oid = f"O{len(self.orders) + 1}"
+            self.orders[oid] = json
+            return Resp({"result": {"orderId": oid, "clientOrderId": json["clientOrderId"]}})
+        def get(self, url, headers=None, params=None, timeout=None):
+            o = self.orders[url.rsplit("/", 1)[-1]]
+            px = o.get("price") or "212.04"
+            qty = o.get("quantity") or format(float(o["orderAmount"]) / float(px), ".6f")
+            return Resp({"result": {"status": "FILLED", "quantity": qty, "execution": {
+                "filledQuantity": qty, "averageFilledPrice": px}}})
+
+    def venue(cls, fake):
+        v = cls()
+        v.session, v._seq, v.token, v.CONFIRM_WAIT = fake, "7", (lambda: "t"), 0
+        return v
+
+    class Toss(bk.RoutedBroker):
+        def __init__(self, **kw):
+            bk.PaperBroker.__init__(self, **kw)
+            self.fake = FakeToss()
+            self.venues = {"KR": venue(bk.TossKRVenue, self.fake),
+                           "US": venue(bk.TossVenue, self.fake)}
+            self.blocked, self.mode = {}, "routed:toss"
+
+    saved = C.LIVE_TRADING
+    try:
+        # 실주문 스위치가 꺼져 있으면 아무것도 안 나가고 장부도 그대로다
+        C.LIVE_TRADING = False
+        b = Toss.fresh(10_000_000)
+        for sym, qty, px in (("005930", 3, 70_000), ("AAPL", 2, 190.0)):
+            try:
+                b.buy(sym, "STABLE", qty, px)
+            except bk.Rejected as exc:
+                assert "AI_TRADER_LIVE" in str(exc), exc
+            else:
+                raise AssertionError(f"AI_TRADER_LIVE=0 인데 {sym} 주문이 나갔다")
+        assert not b.fake.orders and not b.positions, "스위치가 꺼져 있는데 주문·장부가 움직였다"
+
+        C.LIVE_TRADING = True
+        b = Toss.fresh(10_000_000)
+        b.buy("005930", "STABLE", 3, 70_050)          # 국장 매수
+        b.buy("AAPL", "STABLE", 2, 190.129)           # 미장 정수 매수
+        b.buy("NVDA", "AGGRESSIVE", 0.017, 212.04)    # 미장 소수점 매수
+        assert b.positions["005930"].qty == 3 and b.positions["005930"].avg == 70_000
+        assert b.positions["AAPL"].qty == 2 and b.positions["AAPL"].avg == 190.12
+        assert b.positions["NVDA"].qty > 0, "소수점 매수가 장부에 안 들어갔다"
+        b.sell("005930", 3, 71_000)                   # 국장 매도
+        b.sell("AAPL", 2, 195.0)                      # 미장 매도
+        assert "005930" not in b.positions and "AAPL" not in b.positions, b.positions
+
+        sent = list(b.fake.orders.values())
+        kr_buy, us_buy, frac, kr_sell, us_sell = sent
+        assert kr_buy == {**kr_buy, "symbol": "005930", "side": "BUY", "orderType": "LIMIT",
+                          "price": "70000", "quantity": "3"}, kr_buy
+        assert us_buy == {**us_buy, "symbol": "AAPL", "side": "BUY", "orderType": "LIMIT",
+                          "price": "190.12", "quantity": "2"}, us_buy
+        assert frac["orderType"] == "MARKET" and "orderAmount" in frac and "quantity" not in frac, frac
+        assert kr_sell["side"] == "SELL" and kr_sell["price"] == "71000", kr_sell
+        assert us_sell["side"] == "SELL" and us_sell["price"] == "195.00", us_sell
+        assert all(h.get("X-Tossinvest-Account") == "7" for h in b.fake.headers), "계좌 헤더 없이 주문했다"
+        assert b.realized["STABLE"] > 0, "매도 차익이 장부에 안 남았다"
+    finally:
+        C.LIVE_TRADING = saved
+
+
+def watch_ignores_holdings_in_a_closed_market():
+    """미장 시간에 국장 보유를 어제 종가로 재지 않는다. 익절이 몇 초마다 다시 걸려
+    LLM 을 밤새 깨우고 닫힌 시장에 주문을 내게 된다."""
+    from . import loop as _loop
+    class Pos:
+        def __init__(self, sym, avg):
+            self.symbol, self.qty, self.avg, self.sleeve = sym, 1.0, avg, "STABLE"
+    class B:
+        def __init__(self): self.positions = {"005930": Pos("005930", 100000.0),
+                                              "AAPL": Pos("AAPL", 100.0)}
+        def check_kill_switch(self, p): return None
+        def stop_loss_breaches(self, p): return []
+        def save(self): pass
+    class F:   # 미장만 열려 있다. 국장 보유는 어제 종가로 +20% 다.
+        def prices(self, syms): return {"005930": 120000.0, "AAPL": 100.0}
+        def is_open(self): return True
+        def is_open_for(self, s): return C.market_of(s) == "US"
+    assert _loop.watch(B(), F(), 4) == "", "닫힌 시장 보유의 어제 종가로 익절을 걸었다"
+
 CHECKS = [
     ("6:4 슬리브 현금은 섞이지 않는다", sleeves_are_separate),
     ("한 종목 20% 상한이 지켜진다", position_cap_holds),
@@ -1246,6 +1342,8 @@ CHECKS = [
     ("토스 토큰을 프로세스끼리 안 뺏는다", toss_token_is_shared_not_fought_over),
     ("토스 키만으로 국내·해외가 다 나간다", toss_alone_trades_both_markets),
     ("토스 체결은 원장에서 읽는다", toss_fills_are_read_from_the_ledger),
+    ("토스로 국장·미장 매수·매도가 끝까지 간다", toss_buys_and_sells_both_markets),
+    ("감시가 닫힌 시장 보유를 안 잰다", watch_ignores_holdings_in_a_closed_market),
 ]
 
 

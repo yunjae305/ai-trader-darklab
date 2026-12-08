@@ -130,11 +130,14 @@ def watch(broker, feed, seconds: int) -> str:
     base: dict[str, float] = {}
     while time.time() < deadline:
         time.sleep(min(C.WATCH_SECONDS, max(0.0, deadline - time.time())))
-        held = [p.symbol for p in broker.positions.values()]
+        # 닫힌 시장의 보유는 보지 않는다. 미장 시간에 국장 보유를 어제 종가로 재면
+        # 익절·손절이 몇 초마다 다시 걸려 LLM 을 밤새 깨우고, 닫힌 시장에 주문을 낸다.
+        held = [p.symbol for p in broker.positions.values()
+                if data.feed_open_for(feed, p.symbol)]
         if not held:
             continue                      # 들고 있는 게 없으면 볼 것도 없다
         try:
-            prices = {s: v for s, v in feed.prices(held).items() if v > 0}
+            prices = {s: v for s, v in feed.prices(held).items() if v > 0 and s in held}
         except Exception:
             continue                      # 조회 실패는 사건이 아니다
         if not prices:
