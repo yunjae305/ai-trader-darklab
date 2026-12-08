@@ -162,6 +162,10 @@ AI_TRADER_MODEL=claude-opus-5
 AI_TRADER_RESEARCH_MODEL=claude-opus-5
 AI_TRADER_CODEX_MODEL=
 AI_TRADER_BRAIN_TIMEOUT=240
+# Claude 구독(Pro/Max)으로 판단할 때: ANTHROPIC_API_KEY 는 비우고, 서버에서
+# `~/.local/bin/claude setup-token` 으로 받은 토큰을 넣는다. install.sh 가 CLI 경로를 채운다.
+CLAUDE_CODE_OAUTH_TOKEN=
+AI_TRADER_CLAUDE_CLI=
 
 # --- 토스증권 Open API (국내·해외 주문 + 시세) ---
 # WTS 로그인 > 설정 > Open API 에서 발급. 같은 화면의 '허용 IP 관리'에 이 PC 의 IP 도 등록해야 한다.

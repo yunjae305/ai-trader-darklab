@@ -18,6 +18,7 @@ PC 를 켜 두지 않아도 서버가 매매하고, 폰·PC 어디서나 HTTPS �
 |---|---|
 | 토스 키만 | 국내·해외 **실시세 + 자동매매** (판단은 퀀트 점수 규칙). 학습은 **안 된다** |
 | 토스 키 + `ANTHROPIC_API_KEY` | LLM 이 판단하고, 매 사이클 배운 것을 남기고, **매주 정책을 고쳐 쓴다** |
+| 토스 키 + Claude 구독 (`CLAUDE_CODE_OAUTH_TOKEN`) | 위와 같다. API 요금 대신 구독 한도 안에서 돈다 |
 
 "점점 학습"은 LLM 이 있어야 성립한다. 퀀트 점수는 사람이 정한 임계값이라 이 랩은 그 결과로
 정책을 고치지 않는다 (README 의 `quant-fallback` 참고). 키 없이 시작해서 나중에 넣어도 된다.
@@ -61,7 +62,8 @@ nano .env
 | 변수 | 어디서 |
 |---|---|
 | `TOSS_CLIENT_ID` / `TOSS_CLIENT_SECRET` | 토스증권 PC 웹(WTS) → 설정 → Open API → 발급 |
-| `ANTHROPIC_API_KEY` (권장) | console.anthropic.com → API Keys |
+| `ANTHROPIC_API_KEY` | console.anthropic.com → API Keys (종량제) |
+| `CLAUDE_CODE_OAUTH_TOKEN` (구독제) | 서버에서 `~/.local/bin/claude setup-token` → 브라우저로 구독 계정 로그인 → 나온 토큰. API 키와 둘 중 하나만 |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` (선택) | 체결·손절·킬스위치 알림. `python -m ai_trader.telegram --chat-id` |
 
 그리고 **토스 WTS → 설정 → Open API → 허용 IP 관리** 에 서버 공인 IP 를 등록한다.
@@ -147,7 +149,9 @@ bash deploy/oracle/install.sh
 | 매주 토 10:00 | 실제 일봉을 새로 받고, 연구원 LLM 이 운용 기록만 근거로 `policy.md` 를 고쳐 쓴다. 30일 백테스트로 재서 좋아지면 남기고 아니면 되돌린다 | `lab/policy.md`, `research/experiments.jsonl`, `lab/learn.log` |
 
 주간 학습은 백테스트 1회에 LLM 을 약 30번 부른다. 기준선 1회 + 제안 3회라 **주당 약 120번**이다.
-비용은 console.anthropic.com 의 Usage 에서 확인하라. 첫 학습을 지금 바로 돌려 보려면:
+API 키면 비용은 console.anthropic.com 의 Usage 에서 확인하라. 구독제면 매매 판단(하루 약 90번)과
+학습이 같은 구독 한도를 쓴다. 한도에 걸리면 그 사이클은 매매를 쉬고(손절·익절 감시는 계속 돈다),
+한도가 풀리면 다시 판단한다. 모자라면 `AI_TRADER_CYCLE_SECONDS` 를 늘리거나 `AI_TRADER_MODEL` 을 가벼운 모델로 바꾼다. 첫 학습을 지금 바로 돌려 보려면:
 
 ```bash
 sudo systemctl start darklab-learn     # 끝날 때까지 수십 분

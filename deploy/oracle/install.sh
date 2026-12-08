@@ -21,11 +21,11 @@ if [ "$(id -u)" -eq 0 ]; then
     exit 1
 fi
 
-say "1/7 패키지 (python venv, caddy)"
+say "1/8 패키지 (python venv, caddy)"
 sudo apt-get update -qq
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-venv python3-pip caddy >/dev/null
 
-say "2/7 메모리 — 2GB 미만이면 스왑 2GB"
+say "2/8 메모리 — 2GB 미만이면 스왑 2GB"
 mem_mb=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)
 if [ "$mem_mb" -lt 2000 ] && [ -z "$(swapon --show)" ]; then
     sudo fallocate -l 2G /swapfile
@@ -38,7 +38,7 @@ else
     echo "    RAM ${mem_mb}MB — 그대로"
 fi
 
-say "3/7 파이썬 환경 ($VENV)"
+say "3/8 파이썬 환경 ($VENV)"
 [ -x "$PY" ] || python3 -m venv "$VENV"
 "$PY" -m pip install -q --upgrade pip
 "$PY" -m pip install -q -e "$REPO"
@@ -52,7 +52,7 @@ if [ ! -f "$REPO/data/bars_1d.parquet" ]; then
         || echo "    일봉을 못 받았다 — 나중에: .venv/bin/python -m ai_trader.download --market kr,us --timeframes 1d"
 fi
 
-say "4/7 .env"
+say "4/8 .env"
 if [ ! -f "$ENV_FILE" ]; then
     cp "$REPO/.env.example" "$ENV_FILE"
     echo "    .env.example 을 복사했다 — 키를 채워야 한다"
@@ -65,7 +65,34 @@ if [ -z "$(envval AI_TRADER_DASH_TOKEN)" ]; then
     echo "    대시보드 토큰을 만들었다"
 fi
 
-say "5/7 공인 IP 와 방화벽 (80, 443)"
+say "5/8 Claude CLI (구독제 판단 엔진)"
+CLAUDE_BIN="$(envval AI_TRADER_CLAUDE_CLI)"
+[ -n "$CLAUDE_BIN" ] || CLAUDE_BIN="$(command -v claude || true)"
+[ -n "$CLAUDE_BIN" ] || { [ -x "$HOME/.local/bin/claude" ] && CLAUDE_BIN="$HOME/.local/bin/claude"; } || true
+if [ -z "$CLAUDE_BIN" ]; then
+    echo "    Claude Code CLI 를 공식 설치 스크립트로 깐다"
+    curl -fsSL https://claude.ai/install.sh | bash >/dev/null || true
+    [ -x "$HOME/.local/bin/claude" ] && CLAUDE_BIN="$HOME/.local/bin/claude"
+fi
+if [ -n "$CLAUDE_BIN" ]; then
+    # systemd 서비스의 PATH 에는 ~/.local/bin 이 없다. 이름만 두면 서비스가 CLI 를 못 찾고
+    # 조용히 퀀트 점수로 매매한다 — 절대 경로를 .env 에 박아 둔다.
+    if [ -z "$(envval AI_TRADER_CLAUDE_CLI)" ]; then
+        sed -i '/^AI_TRADER_CLAUDE_CLI=/d' "$ENV_FILE"
+        echo "AI_TRADER_CLAUDE_CLI=$CLAUDE_BIN" >> "$ENV_FILE"
+    fi
+    if [ -z "$(envval ANTHROPIC_API_KEY)" ] && [ -z "$(envval CLAUDE_CODE_OAUTH_TOKEN)" ]; then
+        echo "    구독 로그인이 아직이다: $CLAUDE_BIN setup-token 을 실행해 나온 토큰을"
+        echo "    .env 의 CLAUDE_CODE_OAUTH_TOKEN= 에 넣고 이 스크립트를 다시 돌려라"
+    else
+        echo "    $CLAUDE_BIN"
+    fi
+else
+    echo "    Claude CLI 를 못 깔았다 — 판단은 퀀트 점수로 돈다."
+    echo "    수동: curl -fsSL https://claude.ai/install.sh | bash  후 이 스크립트를 다시 실행"
+fi
+
+say "6/8 공인 IP 와 방화벽 (80, 443)"
 IP="$(curl -4 -fsS -m 10 https://ifconfig.me || true)"
 DOMAIN="$(envval DARKLAB_DOMAIN)"
 if [ -z "$DOMAIN" ]; then
@@ -85,7 +112,7 @@ if command -v netfilter-persistent >/dev/null; then
     sudo netfilter-persistent save >/dev/null 2>&1 || true
 fi
 
-say "6/7 HTTPS ($DOMAIN → 127.0.0.1:$PORT)"
+say "7/8 HTTPS ($DOMAIN → 127.0.0.1:$PORT)"
 # 대시보드는 127.0.0.1 에만 뜬다. 바깥에서는 caddy 의 HTTPS 로만 닿는다 —
 # 주소에 토큰이 실리므로 평문 HTTP 로 열면 지나가는 누구나 토큰을 본다.
 sudo tee /etc/caddy/Caddyfile >/dev/null <<EOF
@@ -97,7 +124,7 @@ EOF
 sudo systemctl enable -q caddy
 sudo systemctl restart caddy
 
-say "7/7 서비스"
+say "8/8 서비스"
 unit() { sudo tee "/etc/systemd/system/$1" >/dev/null; }
 
 unit darklab-dash.service <<EOF
