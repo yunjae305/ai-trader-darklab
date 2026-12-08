@@ -136,6 +136,9 @@ def fractional_buy_goes_out_as_amount():
     assert len(bk.TossVenue.order_body("NVDA", "SELL",
                                        bk.round_qty("NVDA", 0.1234567), 1)["quantity"]
                .split(".")[1]) == 6
+    # 반올림하면 보유보다 0.000001주 많이 팔려다 매도가능수량 부족으로 거부된다
+    assert bk.TossVenue.order_body("NVDA", "SELL", 0.1234567, 1)["quantity"] == "0.123456", \
+        "소수점 매도 수량을 반올림했다 — 가진 것보다 많이 판다"
 
 
 def kill_switch_halts_trading():
@@ -1323,6 +1326,102 @@ def toss_orders_screen_shows_the_ledger():
     assert rows["O2"]["filled_price"] == 212.04 and rows["O3"]["filled_price"] == 69_900
 
 
+class _TossResp:
+    def __init__(self, body, code=200):
+        self.body, self.status_code, self.text = body, code, str(body)
+    def json(self): return self.body
+    def raise_for_status(self): pass
+
+
+class _FakeToss:
+    """주문은 받는 즉시 전량 체결된 것으로 답한다. refuse(body) 가 참이면 422 로 거부한다."""
+    def __init__(self, refuse=lambda body: None):
+        self.orders, self.refuse = {}, refuse
+    def post(self, url, headers=None, json=None, timeout=None):
+        code = self.refuse(json)
+        if code:
+            return _TossResp({"error": {"code": code, "message": "거부"}}, 422)
+        oid = f"O{len(self.orders) + 1}"
+        self.orders[oid] = json
+        return _TossResp({"result": {"orderId": oid}})
+    def get(self, url, headers=None, params=None, timeout=None):
+        o = self.orders[url.rsplit("/", 1)[-1]]
+        return _TossResp({"result": {"status": "FILLED", "quantity": o["quantity"], "execution": {
+            "filledQuantity": o["quantity"], "averageFilledPrice": o.get("price") or "200"}}})
+
+
+def _toss_broker(fake):
+    class Toss(bk.RoutedBroker):
+        def __init__(self, **kw):
+            bk.PaperBroker.__init__(self, **kw)
+            self.venues = {}
+            for market, cls in (("KR", bk.TossKRVenue), ("US", bk.TossVenue)):
+                v = cls()
+                v.session, v._seq, v.token, v.CONFIRM_WAIT = fake, "7", (lambda: "t"), 0
+                self.venues[market] = v
+            self.blocked, self.mode = {}, "routed:toss"
+    return Toss.fresh(10_000_000)
+
+
+def mixed_fractional_sell_sends_whole_shares_first():
+    """3.4주 매도는 정수 3주(지정가)와 0.4주(시장가)로 나눠 보낸다.
+
+    소수점 매도는 미국 정규장 마감 1시간 전까지만 받는다. 한 주문으로 보내면 그 밖의
+    시간에는 3주까지 통째로 거부되어 손절이 안 된다.
+    """
+    def outside_hours(body):
+        if body["orderType"] == "MARKET" and body.get("quantity") and "." in body["quantity"]:
+            return "fractional-quantity-outside-regular-hours"
+    saved = C.LIVE_TRADING
+    try:
+        C.LIVE_TRADING = True
+        for refuse, left in ((outside_hours, 0.4), (lambda body: None, 0.0)):
+            fake = _FakeToss(refuse)
+            b = _toss_broker(fake)
+            b.positions["NVDA"] = bk.Position("NVDA", "AGGRESSIVE", 3.4, 210.0)
+            fill = b.sell("NVDA", 3.4, 200.0)
+            first = list(fake.orders.values())[0]
+            assert first["orderType"] == "LIMIT" and first["quantity"] == "3", \
+                f"정수 부분을 지정가로 먼저 안 보냈다: {first}"
+            held = b.positions["NVDA"].qty if "NVDA" in b.positions else 0.0
+            assert abs(held - left) < 1e-9, f"남은 보유가 틀렸다: {held} (기대 {left})"
+            if left:
+                assert fill["qty"] == 3 and fill["remainder"]["status"] == "REJECTED", fill
+                assert "outside-regular-hours" in fill["remainder"]["reason"], fill["remainder"]
+            else:
+                second = list(fake.orders.values())[1]
+                assert second["orderType"] == "MARKET" and second["quantity"] == "0.400000", second
+                assert abs(fill["qty"] - 3.4) < 1e-9, f"체결 기록이 0.4주를 빠뜨렸다: {fill}"
+    finally:
+        C.LIVE_TRADING = saved
+
+
+def app_only_setting_rejection_says_what_to_do():
+    """국내 거래소 설정이 '통합'이 아니면 API 국내 주문이 전부 거부된다. 앱에서만 바꿀 수 있다.
+
+    원문 JSON 대신 할 일을 맨 앞에 적는다 — 대시보드는 앞 120자, 텔레그램은 첫 문장만 보여 준다.
+    """
+    saved = C.LIVE_TRADING
+    try:
+        C.LIVE_TRADING = True
+        b = _toss_broker(_FakeToss(lambda body: "investor-exchange-not-integrated"))
+        try:
+            b.buy("005930", "STABLE", 3, 70_000)
+        except bk.Rejected as exc:
+            why = str(exc)
+        else:
+            raise AssertionError("거부됐는데 주문이 나간 것으로 처리했다")
+        assert why.startswith("토스 앱에서 국내주식 거래소 설정을 '통합'으로"), why
+        assert "investor-exchange-not-integrated" in why, "원래 오류 코드가 사라졌다"
+        rec = {"status": "REJECTED", "action": "BUY", "symbol": "005930", "quantity": 3,
+               "price": 70_000, "reason_rejected": why}
+        from . import telegram as T
+        assert "'통합'으로" in T._decision_text(rec), "텔레그램 알림에 안내가 안 뜬다"
+        assert not b.positions, "거부된 주문이 장부에 들어갔다"
+    finally:
+        C.LIVE_TRADING = saved
+
+
 CHECKS = [
     ("6:4 슬리브 현금은 섞이지 않는다", sleeves_are_separate),
     ("한 종목 20% 상한이 지켜진다", position_cap_holds),
@@ -1373,6 +1472,8 @@ CHECKS = [
     ("감시는 체결 한 건에 반응하고 끊기면 다시 붙는다", watch_reacts_on_every_trade_tick),
     ("토스가 주문을 받는 시간외 세션에도 돈다", market_is_open_whenever_toss_takes_orders),
     ("주문 현황이 토스 원장 그대로다", toss_orders_screen_shows_the_ledger),
+    ("3.4주 매도는 정수 3주를 먼저 판다", mixed_fractional_sell_sends_whole_shares_first),
+    ("앱 설정 때문에 거부되면 할 일을 알린다", app_only_setting_rejection_says_what_to_do),
 ]
 
 

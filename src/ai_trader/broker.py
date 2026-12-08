@@ -560,6 +560,23 @@ class TossVenue(Venue):
         node = body.get("result", body)
         return _num(node.get("cashBuyingPower", node.get("cash", node.get("amount"))))
 
+    # 토스 앱에서만 바꿀 수 있는 설정 때문에 거부된 것. API 키로는 못 바꾸고 읽을 방법도
+    # 없으니, 원문 JSON 대신 할 일을 맨 앞에 적는다 — 대시보드와 텔레그램이 앞부분만 보여 준다.
+    APP_FIX = {
+        "investor-exchange-not-integrated":
+            "토스 앱에서 국내주식 거래소 설정을 '통합'으로 바꿔야 국내 주문이 나간다",
+    }
+
+    @classmethod
+    def _rejected(cls, r) -> Rejected:
+        try:
+            code = str((r.json().get("error") or {}).get("code") or "")
+        except Exception:
+            code = ""
+        if code in cls.APP_FIX:
+            return Rejected(f"{cls.APP_FIX[code]} (toss {r.status_code} {code})")
+        return Rejected(f"toss {r.status_code}: {r.text[:200]}")
+
     @staticmethod
     def order_body(symbol: str, side: str, qty: float, price: float) -> dict:
         """토스가 받는 주문 본문. 소수점 규칙이 매수·매도에서 서로 다르다.
@@ -574,7 +591,8 @@ class TossVenue(Venue):
             return {**body, "orderType": "LIMIT", "price": _us_limit_price(price),
                     "quantity": str(int(qty))}
         if side == "SELL":
-            return {**body, "orderType": "MARKET", "quantity": f"{qty:.6f}"}
+            # 반올림하면 보유보다 0.000001주 많이 팔려다 거부된다 — 내림한다
+            return {**body, "orderType": "MARKET", "quantity": f"{round_qty(symbol, qty):.6f}"}
         # ponytail: 체결 수량은 시장가라 요청과 다르다. 다음 sync() 가 장부를 맞춘다.
         return {**body, "orderType": "MARKET", "orderAmount": _usd_amount(qty, price)}
 
@@ -588,7 +606,7 @@ class TossVenue(Venue):
             json=self.order_body(symbol, side, qty, price),
             timeout=10)
         if r.status_code >= 400:
-            raise Rejected(f"toss {r.status_code}: {r.text[:200]}")
+            raise self._rejected(r)
         body = r.json()
         node = body.get("result", body) if isinstance(body, dict) else {}
         # 주문번호를 ord_no 로 올려 둔다 — 기록과 체결 확인이 이 이름으로 찾는다.
@@ -866,12 +884,35 @@ class RoutedBroker(PaperBroker):
 
     def sell(self, symbol: str, qty: float, price: float) -> dict:
         self.venue_for(symbol)
-        probe_fill = self._probe().sell(symbol, qty, price)
-        sent = self._send(symbol, "SELL", probe_fill["qty"], price)
+        want = self._probe().sell(symbol, qty, price)["qty"]
+        whole = int(want)
+        if not 0 < whole < want:
+            return self._sell_once(symbol, want, price)
+        # 3.4주를 한 주문으로 보내면 소수점 시장가 매도가 된다. 토스는 그걸 미국 정규장
+        # 마감 1시간 전까지만 받아서, 그 밖에서는 3주까지 통째로 거부되고 손절이 안 된다.
+        # 정수는 지정가로 먼저 팔고 남은 0.4주만 따로 보낸다.
+        fill = self._sell_once(symbol, float(whole), price)
+        rest = round_qty(symbol, float(Decimal(str(want)) - whole))
+        try:
+            more = self._sell_once(symbol, rest, price)
+        except Rejected as exc:
+            fill["remainder"] = {"qty": rest, "status": "REJECTED", "reason": str(exc)[:200]}
+            return fill
+        fill["remainder"] = {"qty": more["qty"], "status": more["confirm"].get("state"),
+                             "order_no": more["broker"].get("ord_no")}
+        if more["qty"] > 0:   # 기록은 실제로 판 전체 — 체결가는 수량 가중 평균
+            total = fill["qty"] + more["qty"]
+            fill["price"] = ((fill["price"] or 0) * fill["qty"] + more["price"] * more["qty"]) / total
+            fill["qty"] = total
+            fill["proceeds"] = (fill.get("proceeds") or 0) + more["proceeds"]
+            fill["realized_pnl"] = (fill.get("realized_pnl") or 0) + more["realized_pnl"]
+        return fill
+
+    def _sell_once(self, symbol: str, qty: float, price: float) -> dict:
+        sent = self._send(symbol, "SELL", qty, price)
         if sent.get("skipped"):
             raise Rejected(str(sent["skipped"]))
-        return _settle(self, self.venue_for(symbol), sent, symbol, None, "SELL",
-                       probe_fill["qty"], price)
+        return _settle(self, self.venue_for(symbol), sent, symbol, None, "SELL", qty, price)
 
 
 def make_broker(paper: bool = True):

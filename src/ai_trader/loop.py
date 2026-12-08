@@ -87,6 +87,8 @@ def _filled(fill: dict, symbol: str) -> dict:
     if C.market_of(symbol) == "US":
         # 환산율을 안 적으면 원화 금액을 나중에 재현할 수 없다.
         out["usd_krw"] = C.USD_KRW
+    if fill.get("remainder"):
+        out["remainder"] = fill["remainder"]   # 따로 보낸 소수점 부분 — 거부됐으면 그 이유
     return out
 
 
