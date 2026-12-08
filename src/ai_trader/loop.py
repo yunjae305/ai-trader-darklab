@@ -92,6 +92,22 @@ def _filled(fill: dict, symbol: str) -> dict:
     return out
 
 
+def with_theses(snapshot: dict) -> dict:
+    """보유마다 마지막으로 산 이유(bought_because)와 틀렸다고 볼 조건(wrong_if)을 붙인다.
+
+    LLM 은 처음 낸 '사라'를 '팔라'로 바꾸려면 훨씬 많은 반대 근거를 요구한다(보유 편향).
+    살 때 적은 조건을 매 사이클 눈앞에 둔다. 체결된 매수만 센다 — 거부된 매수의 이유는 보유의 이유가 아니다.
+    """
+    bought = {r["symbol"]: r for r in journal.read("decisions")
+              if r.get("action") == "BUY" and did_fill(r)}
+    for pos in snapshot["positions"]:
+        rec = bought.get(pos["symbol"])
+        if rec:
+            pos["bought_because"] = rec.get("reason") or ""
+            pos["wrong_if"] = rec.get("invalidation") or ""
+    return snapshot
+
+
 def enforce_stop_loss(broker, prices: dict[str, float]) -> list[dict]:
     """손절선을 넘긴 보유를 전량 정리한다. brain 에게 묻지 않는다 — 사람이 정한 경계다.
 
@@ -278,7 +294,7 @@ def cycle(broker, feed, mlf=None, step: int | None = None, with_news: bool = Tru
         snapshot["diversification"] = held_correlation(broker, feed, active)
 
     observations = data.observe(feed, active, with_news=with_news)
-    verdict = brain.decide(snapshot, observations, recent_history(feed, symbols=active))
+    verdict = brain.decide(with_theses(snapshot), observations, recent_history(feed, symbols=active))
     orders = brain.validate(verdict.get("decisions", []), snapshot, active_prices,
                             universe=active)
 
@@ -289,6 +305,8 @@ def cycle(broker, feed, mlf=None, step: int | None = None, with_news: bool = Tru
                "quantity": d["quantity"], "confidence": d.get("confidence"),
                "reason": d.get("reason", "")[:400], "price": round(price, 1),
                "brain": verdict.get("brain"), "mode": broker.mode}
+        if d["action"] == "BUY":
+            rec["invalidation"] = str(d.get("invalidation") or "")[:300]   # 보유하는 동안 다시 보여 준다
         try:
             fill = (broker.buy(sym, d["sleeve"], d["quantity"], price) if d["action"] == "BUY"
                     else broker.sell(sym, d["quantity"], price))

@@ -1493,6 +1493,45 @@ def intraday_flow_is_measured_from_two_hours_ago():
     assert "장중 흐름" not in brain._prompt({"positions": []}, [], []), "분봉이 없는데 흐름 칸을 만들었다"
 
 
+def held_positions_carry_why_they_were_bought():
+    """살 때 '틀렸다고 볼 조건'을 적게 하고, 들고 있는 동안 매 사이클 그 조건을 다시 보여 준다.
+
+    LLM 은 처음 낸 '사라'를 '팔라'로 바꾸려면 훨씬 많은 반대 근거를 요구한다(보유 편향).
+    '팔까?' 대신 '산 이유가 깨졌나?'를 보게 한다 — 무엇을 할지는 여전히 brain 이 정한다.
+    """
+    item = brain.DECISION_SCHEMA["properties"]["decisions"]["items"]
+    assert "invalidation" in item["properties"] and "invalidation" in item["required"], \
+        "판단 양식에 '틀렸다고 볼 조건' 칸이 없다"
+    sym = C.UNIVERSE[0]
+    seen = []
+
+    def fake(snapshot, observations, history=None, **kw):
+        seen.append(snapshot)
+        qty, why = ((1, "수주 취소 공시가 나오면") if len(seen) == 1 else
+                    (10 ** 9, "거부될 매수의 조건"))       # 두 번째는 한도 초과로 거부된다
+        return {"brain": "claude-test", "market_view": "", "watchlist": [], "lesson": "",
+                "decisions": [{"symbol": sym, "action": "BUY", "sleeve": "STABLE", "quantity": qty,
+                               "confidence": 0.6, "reason": "HBM 수주", "invalidation": why}]}
+
+    saved, saved_research = brain.decide, C.RESEARCH
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            C.RESEARCH = Path(tmp)                 # 다른 점검이 남긴 매수 기록과 섞이지 않게
+            brain.decide = fake
+            feed, b = data.SyntheticFeed(), bk.PaperBroker.fresh(10_000_000)
+            for _ in range(3):
+                loop.cycle(b, feed, with_news=False)
+            first = journal.read("decisions")[0]
+    finally:
+        brain.decide, C.RESEARCH = saved, saved_research
+    assert first.get("invalidation") == "수주 취소 공시가 나오면", "매수 기록에 틀렸다고 볼 조건이 안 남았다"
+    assert not seen[0]["positions"], "검사 전제: 처음에는 보유가 없어야 한다"
+    for snap in seen[1:]:
+        pos = next(p for p in snap["positions"] if p["symbol"] == sym)
+        assert pos.get("wrong_if") == "수주 취소 공시가 나오면", f"보유에 산 이유가 안 붙었다: {pos}"
+        assert pos.get("bought_because") == "HBM 수주", pos
+
+
 CHECKS = [
     ("6:4 슬리브 현금은 섞이지 않는다", sleeves_are_separate),
     ("한 종목 20% 상한이 지켜진다", position_cap_holds),
@@ -1546,6 +1585,7 @@ CHECKS = [
     ("3.4주 매도는 정수 3주를 먼저 판다", mixed_fractional_sell_sends_whole_shares_first),
     ("앱 설정 때문에 거부되면 할 일을 알린다", app_only_setting_rejection_says_what_to_do),
     ("장중 흐름은 오늘 정규장 1분봉, N분 전 대비로 잰다", intraday_flow_is_measured_from_two_hours_ago),
+    ("보유마다 산 이유와 틀렸다고 볼 조건이 붙어 간다", held_positions_carry_why_they_were_bought),
 ]
 
 

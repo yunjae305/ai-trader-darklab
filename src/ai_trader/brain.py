@@ -33,8 +33,11 @@ DECISION_SCHEMA = {
                     "quantity": {"type": "number"},
                     "confidence": {"type": "number"},
                     "reason": {"type": "string"},
+                    "invalidation": {"type": "string", "description":
+                                     "BUY 일 때만: 무엇이 확인되면 산 이유가 틀렸다고 볼지. 그 밖에는 빈 문자열."},
                 },
-                "required": ["symbol", "action", "sleeve", "quantity", "confidence", "reason"],
+                "required": ["symbol", "action", "sleeve", "quantity", "confidence", "reason",
+                             "invalidation"],
                 "additionalProperties": False,
             },
         },
@@ -77,6 +80,9 @@ watchlist에는 관측 팩 중 다시 볼 가치가 있는 후보만 최대 8개
 
 거래를 위한 거래는 하지 마라. 아무것도 할 이유가 없으면 decisions 를 비워도 된다.
 reason 에는 결론이 아니라 근거를 써라 — 어떤 관측치와 어떤 뉴스가 그 판단을 만들었는지.
+관측 팩과 계좌 현황에 없는 숫자(실적·목표가·수급 등)는 근거로 쓰지 마라. 모르는 것은 모른다고 써라.
+BUY 에는 invalidation 에 '무엇이 확인되면 산 이유가 틀렸다고 볼지'를 적어라. 보유 종목에는 그때 적은
+bought_because(산 이유)와 wrong_if(틀렸다고 볼 조건)가 붙어 온다. 보유는 그 조건이 성립했는지부터 봐라.
 
 <policy>
 {policy}
