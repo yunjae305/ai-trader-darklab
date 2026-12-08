@@ -98,6 +98,12 @@ ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
 BRAIN_MODEL = os.getenv("AI_TRADER_MODEL", "claude-opus-5")
 RESEARCH_MODEL = os.getenv("AI_TRADER_RESEARCH_MODEL", "claude-opus-5")
 
+# --- JEV (TypeSafe 결정 모델). 지금은 기록만 한다 — 주문을 내지 않는다 (jev.py). ---
+# 키가 없으면 부르지 않는다. 공식 문서는 TYPESAFE_API_KEY, jev-trader 는 TYPESAFE_AI_API_KEY 를 쓴다.
+TYPESAFE_API_KEY = os.getenv("TYPESAFE_API_KEY") or os.getenv("TYPESAFE_AI_API_KEY", "")
+JEV_MODEL = os.getenv("AI_TRADER_JEV_MODEL", "jev-latest")
+JEV_HORIZON_MIN = int(os.getenv("AI_TRADER_JEV_HORIZON", "30"))   # '앞으로 몇 분' 을 묻고 채점하나
+
 # --- 판단 백엔드: auto(기본) | api | cli | codex | off ---
 # auto는 API → Claude CLI → Codex CLI 순서다. 로컬 CLI는 로그인된 구독 한도를 쓴다.
 BRAIN_BACKEND = os.getenv("AI_TRADER_BRAIN", "auto")

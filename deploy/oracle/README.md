@@ -65,6 +65,7 @@ nano .env
 | `ANTHROPIC_API_KEY` | console.anthropic.com → API Keys (종량제) |
 | `CLAUDE_CODE_OAUTH_TOKEN` (구독제) | 서버에서 `~/.local/bin/claude setup-token` → 브라우저로 구독 계정 로그인 → 나온 토큰. API 키와 둘 중 하나만 |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` (선택) | 체결·손절·킬스위치 알림. `python -m ai_trader.telegram --chat-id` |
+| `TYPESAFE_API_KEY` (선택) | TypeSafe 콘솔에서 발급. JEV 기록용 — 주문은 안 낸다. 채점은 `python -m ai_trader.jev` |
 
 그리고 **토스 WTS → 설정 → Open API → 허용 IP 관리** 에 서버 공인 IP 를 등록한다.
 안 하면 모든 호출이 403 이다.

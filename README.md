@@ -43,6 +43,7 @@ python3 -m ai_trader.dashboard --lan     # 폰에서 보는 대시보드
 |---|---|
 | `TOSS_CLIENT_ID` / `TOSS_CLIENT_SECRET` | 국내·해외 주문 불가 · 시세가 합성으로 |
 | `DART_API_KEY` | 국내 종목 상세실적을 못 봄 |
+| `TYPESAFE_API_KEY` | JEV 기록을 안 함 (주문과 무관) |
 | `ANTHROPIC_API_KEY` | Claude CLI, 이어서 Codex CLI 사용; 둘 다 없으면 퀀트 점수로 매매 |
 
 `TOSS_ACCOUNT` 는 **비워둬도 된다** — `GET /api/v1/accounts` 로 스스로 찾는다.
@@ -66,6 +67,7 @@ Claude CLI가 있으면 라이브 판단과 오토리서치 정책 제안을 맡
 | `TOSS_CLIENT_ID` / `TOSS_CLIENT_SECRET` | 토스 시세·주문 | 합성 시장으로 대체 |
 | `TOSS_ACCOUNT` | 사용할 토스 `accountSeq` | 계좌 목록 첫 항목 자동 선택 |
 | `DART_API_KEY` | 국내 종목 6개년 재무제표 | 상세실적에 이유와 함께 미연결 표시 |
+| `TYPESAFE_API_KEY` / `AI_TRADER_JEV_MODEL` | JEV 기록 (보유 매도 여부, 1분마다) | 안 부름 / `jev-latest` |
 | `AI_TRADER_FETCH_WORKERS` | 관측 팩 병렬 조회 수 (기본 8) | 8 |
 | `GS_QUANT_PATH` | gs-quant 소스 경로 (선택) | stdlib 로 같은 값 계산 |
 | `AI_TRADER_LIVE=1` | 실계좌 주문 허용 | 실주문 안 나감 |
@@ -231,6 +233,15 @@ Claude CLI가 실패하면 같은 호출을 Codex CLI로 다시 시도한다. �
 - LLM 이 "과거 내 판단"으로 되돌려받는 기록에서도 빠진다. 손절 가드레일(`guardrail`) 기록도 같다.
 
 API나 CLI가 판단을 맡는 동안 퀀트 임계값은 매매 결정에 쓰이지 않는다.
+
+### JEV — 지금은 기록만 한다
+
+`TYPESAFE_API_KEY` 가 있으면 감시 중 1분에 한 번 TypeSafe 의 결정 모델 JEV 에게 보유 종목마다
+"지금 팔까, 30분 더 들고 갈까"를 묻는다. 답과 그때 가격을 `research/jev.jsonl` 에 남기고,
+**주문은 내지 않는다**. JEV 는 주식에서 검증된 적이 없어서, 1~2주 기록으로 매도 확률이 실제
+30분 뒤 하락을 맞히는지 본 뒤에 매도 타이밍에만 쓸지 정한다 (사용자 결정).
+`python3 -m ai_trader.jev` 가 매도 확률 구간별 30분 뒤 실제 등락을 보여 준다. 비용은 입력 토큰에만
+붙고, 하루 약 $0.1 수준이다 (보유 5종목·정규장 기준 추정).
 
 ## 실계좌 장부 동기화
 

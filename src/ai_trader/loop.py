@@ -5,7 +5,7 @@ import argparse
 import time
 import traceback
 
-from . import brain, broker as bk, config as C, correlation, data, journal
+from . import brain, broker as bk, config as C, correlation, data, jev, journal
 
 
 def recent_history(feed, limit: int = 12, symbols: list[str] | None = None) -> list[dict]:
@@ -160,6 +160,28 @@ def _react(broker, prices: dict[str, float], base: dict[str, float]) -> str:
     return ""
 
 
+JEV_EVERY = 60        # JEV 에게 묻는 간격(초) — 1분봉 하나에 한 번
+_jev_error = ""
+
+
+def _jev_shadow(broker, feed, prices: dict[str, float]) -> None:
+    """JEV 에게 보유 매도 여부를 묻고 기록만 한다(jev.py). 실패해도 감시는 계속 간다.
+
+    키가 틀렸거나 TypeSafe 가 죽으면 매분 같은 실패가 난다 — 바뀔 때만 남긴다.
+    """
+    global _jev_error
+    if not C.TYPESAFE_API_KEY:
+        return
+    try:
+        jev.shadow(with_theses(broker.snapshot(prices)), feed, prices)
+        _jev_error = ""
+    except Exception as exc:
+        msg = f"{type(exc).__name__}: {str(exc)[:160]}"
+        if msg != _jev_error:
+            journal.jot("incidents", {"kind": "jev_failed", "detail": msg})
+        _jev_error = msg
+
+
 def _held(broker, feed) -> list[str]:
     # 닫힌 시장의 보유는 보지 않는다. 미장 시간에 국장 보유를 어제 종가로 재면
     # 익절·손절이 계속 다시 걸려 LLM 을 밤새 깨우고, 닫힌 시장에 주문을 낸다.
@@ -197,6 +219,7 @@ def watch(broker, feed, seconds: int) -> str:
 def _watch_poll(broker, feed, seconds: int) -> str:
     deadline = time.time() + seconds
     base: dict[str, float] = {}
+    next_jev = 0.0
     while time.time() < deadline:
         time.sleep(min(C.WATCH_SECONDS, max(0.0, deadline - time.time())))
         held = _held(broker, feed)
@@ -210,6 +233,9 @@ def _watch_poll(broker, feed, seconds: int) -> str:
         woke = _react(broker, prices, base)
         if woke:
             return woke
+        if time.time() >= next_jev:
+            next_jev = time.time() + JEV_EVERY
+            _jev_shadow(broker, feed, prices)
     return ""
 
 
@@ -222,7 +248,7 @@ def _watch_stream(broker, feed, stream, seconds: int) -> str:
     deadline = time.time() + seconds
     base: dict[str, float] = {}
     prices: dict[str, float] = {}
-    checked, backoff = 0.0, 1.0
+    checked, backoff, next_jev = 0.0, 1.0, 0.0
     while time.time() < deadline:
         try:
             if time.time() - checked >= STREAM_RECHECK or stream.ws is None:
@@ -255,6 +281,9 @@ def _watch_stream(broker, feed, stream, seconds: int) -> str:
             woke = _react(broker, prices, base)
             if woke:
                 return woke
+            if time.time() >= next_jev:
+                next_jev = time.time() + JEV_EVERY
+                _jev_shadow(broker, feed, prices)
         except Exception as exc:
             if backoff == 1.0:            # 연속 실패는 처음 한 번만 남긴다 — 기록이 묻히지 않게
                 journal.jot("incidents", {"kind": "ws_disconnected",

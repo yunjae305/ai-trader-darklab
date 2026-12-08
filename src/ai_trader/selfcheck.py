@@ -1532,6 +1532,81 @@ def held_positions_carry_why_they_were_bought():
         assert pos.get("bought_because") == "HBM 수주", pos
 
 
+def jev_only_records_and_never_trades():
+    """JEV 는 지금 기록만 한다 (사용자 결정). 보유마다 '지금 팔까, 들고 갈까'를 묻고 답과 가격만 남긴다.
+
+    주식에서 검증된 적 없는 모델이다. 기록으로 30분 뒤 가격을 맞히는지 본 뒤에야 매도 타이밍에 쓴다.
+    """
+    from . import jev
+    sent = []
+
+    class Resp:
+        status_code = 200
+        def raise_for_status(self): pass
+        def json(self):
+            return {"model": "jev-1.14.0", "usage": {"input_tokens": 900},
+                    "answers": {"005930": {"type": "choice", "choice": "sell", "confidence": 0.4,
+                                           "probabilities": {"sell": 0.7, "keep": 0.3}}}}
+
+    def post(url, json=None, headers=None, timeout=None):
+        sent.append({"url": url, "body": json, "auth": (headers or {}).get("Authorization"),
+                     "timeout": timeout})
+        return Resp()
+
+    class Feed(data.SyntheticFeed):
+        def session_bars(self, symbol):
+            return [{"date": "2026-03-25T09:01:00+09:00", "close": 70_000.0},
+                    {"date": "2026-03-25T11:01:00+09:00", "close": 71_400.0}]
+
+    b = bk.PaperBroker.fresh(10_000_000)
+    b.buy("005930", "STABLE", 10, 70_000)
+    snap = b.snapshot({"005930": 71_400})
+    snap["positions"][0].update(bought_because="HBM 수주", wrong_if="수주 취소 공시")
+    saved_key, saved_post, saved_research = C.TYPESAFE_API_KEY, jev.requests.post, C.RESEARCH
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            C.RESEARCH = Path(tmp)
+            jev.requests.post = post
+            C.TYPESAFE_API_KEY = ""
+            assert jev.shadow(snap, Feed(), {"005930": 71_400}) == [] and not sent, "키 없이 JEV 를 불렀다"
+            C.TYPESAFE_API_KEY = "ts-test"
+            assert jev.shadow(snap, data.SyntheticFeed(), {"005930": 71_400}) == [] and not sent, \
+                "실시세가 아닌 합성 시장으로 JEV 를 불렀다"
+            out = jev.shadow(snap, Feed(), {"005930": 71_400})
+            rows = journal.read("jev")
+
+            def late(*a, **k):
+                raise jev.requests.Timeout("late")
+            jev.requests.post = late                 # 감시 중 실패해도 감시는 계속 간다
+            loop._jev_shadow(b, Feed(), {"005930": 71_400})
+            loop._jev_shadow(b, Feed(), {"005930": 71_400})
+            failed = [r for r in journal.read("incidents") if r.get("kind") == "jev_failed"]
+            assert len(failed) == 1, f"같은 실패를 매분 쌓는다: {len(failed)}건"
+    finally:
+        C.TYPESAFE_API_KEY, jev.requests.post, C.RESEARCH = saved_key, saved_post, saved_research
+
+    assert len(sent) == 1 and sent[0]["url"] == "https://api.typesafe.ai/v1/systemone", sent
+    assert sent[0]["auth"] == "Bearer ts-test" and sent[0]["timeout"] <= 5, "늦은 답을 오래 기다린다"
+    body = sent[0]["body"]
+    assert set(body["questions"]) == {"005930"}, "보유가 아닌 종목까지 물었다"
+    q = body["questions"]["005930"]
+    assert q["type"] == "choice" and set(q["criteria"]) == {"sell", "keep"}, q
+    held = body["state"]["holdings"]["005930"]
+    assert held["pnl_pct"] == 2.0 and held["intraday"]["chg_2h_pct"] == 2.0, held
+    assert held["wrong_if"] == "수주 취소 공시", "산 이유를 JEV 에게 안 보여 준다"
+    assert out == rows and rows[0]["p_sell"] == 0.7 and rows[0]["price"] == 71_400, rows
+    assert rows[0]["model"] == "jev-1.14.0", "어느 JEV 판이 답했는지 안 남겼다"
+    assert b.positions["005930"].qty == 10, "기록 전용인데 보유가 바뀌었다"
+
+    # 채점: 매도 확률 구간마다 30분 뒤 실제 등락. 30분 뒤 기록이 없으면(밤사이·매도) 세지 않는다.
+    t = lambda m: f"2026-03-25T{9 + m // 60:02d}:{m % 60:02d}:00"
+    rec = lambda m, p, ps: {"ts": t(m), "symbol": "005930", "price": p, "p_sell": ps}
+    report = jev.report([rec(0, 100, 0.8), rec(10, 100, 0.2), rec(30, 98, 0.5), rec(40, 103, 0.5)])
+    assert report["sell>=0.6"] == {"n": 1, "avg_fwd_pct": -2.0, "fell": 1}, report
+    assert report["sell<0.4"] == {"n": 1, "avg_fwd_pct": 3.0, "fell": 0}, report
+    assert report["0.4~0.6"]["n"] == 0, "30분 뒤 기록이 없는 답을 셌다"
+
+
 CHECKS = [
     ("6:4 슬리브 현금은 섞이지 않는다", sleeves_are_separate),
     ("한 종목 20% 상한이 지켜진다", position_cap_holds),
@@ -1586,6 +1661,7 @@ CHECKS = [
     ("앱 설정 때문에 거부되면 할 일을 알린다", app_only_setting_rejection_says_what_to_do),
     ("장중 흐름은 오늘 정규장 1분봉, N분 전 대비로 잰다", intraday_flow_is_measured_from_two_hours_ago),
     ("보유마다 산 이유와 틀렸다고 볼 조건이 붙어 간다", held_positions_carry_why_they_were_bought),
+    ("JEV 는 기록만 하고 주문을 안 낸다", jev_only_records_and_never_trades),
 ]
 
 

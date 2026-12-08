@@ -70,6 +70,12 @@ def _dart() -> list[tuple[str, str, str]]:
     return [(WARN, "DART 재무제표", "DART_API_KEY 없음 · 국내 종목 상세실적만 비활성")]
 
 
+def _jev() -> list[tuple[str, str, str]]:
+    if C.TYPESAFE_API_KEY:
+        return [(OK, "JEV 기록", f"키 있음 · {C.JEV_MODEL} · 보유 매도 여부를 1분마다 기록만 (주문 안 냄)")]
+    return [(WARN, "JEV 기록", "TYPESAFE_API_KEY 없음 · JEV 를 부르지 않는다")]
+
+
 def _telegram() -> list[tuple[str, str, str]]:
     """알림 경로. 루프는 사람 없이 도니까, 이게 꺼져 있으면 사고를 몇 시간 뒤에 안다."""
     from . import telegram as T
@@ -147,7 +153,7 @@ def _data() -> list[tuple[str, str, str]]:
 
 
 def describe() -> list[tuple[str, str, str]]:
-    rows = _env() + _brain() + _dart() + _telegram() + _feed()
+    rows = _env() + _brain() + _dart() + _jev() + _telegram() + _feed()
     for market in C.MARKETS:
         rows += _venue(market)
     return rows + _data()
@@ -176,6 +182,11 @@ TOSS_ACCOUNT=
 
 # --- DART 전자공시 (국내 종목 상세실적) ---
 DART_API_KEY=
+
+# --- JEV (TypeSafe 결정 모델) — 지금은 보유 매도 여부를 1분마다 기록만 한다. 주문 안 냄 ---
+# 채점: python3 -m ai_trader.jev
+TYPESAFE_API_KEY=
+AI_TRADER_JEV_MODEL=jev-latest
 
 # --- 텔레그램 알림 (체결·손절·킬스위치·엔진 오류) ---
 # 1) 텔레그램에서 @BotFather 에게 /newbot → 토큰을 받는다
