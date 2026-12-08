@@ -83,14 +83,17 @@ def us_session_now(now: datetime | None = None, order_amount: bool = False) -> b
 
 
 TOSS_SESSIONS = ("dayMarket", "preMarket", "regularMarket", "afterMarket")
+# 매매하는 세션. 국장·미장 모두 정규장만 한다 (사용자 결정, 2026-12-08). 프리·애프터·
+# 데이마켓은 토스가 주문을 받아도 거래가 얇고, 국장 조건주문(서버 손절)은 KRX 정규장에서만 발동한다.
+TRADE_SESSIONS = ("regularMarket",)
 
 
 def calendar_sessions(body) -> list[tuple[datetime, datetime]] | None:
-    """토스 장 운영 응답에서 주문이 되는 세션 구간을 전부 뽑는다. 모르는 형태면 None.
+    """토스 장 운영 응답에서 매매하는 세션(TRADE_SESSIONS) 구간을 뽑는다. 모르는 형태면 None.
 
-    국장은 today.integrated.{pre,regular,after}Market (KRX+NXT 통합 08:00~20:00),
-    미장은 today.{day,pre,regular,after}Market (데이마켓 포함). 휴장일은 null 이다.
-    미장 정규장·애프터는 자정을 넘어 '전 영업일'에 속하므로 전일·당일·익일을 다 본다.
+    국장은 today.integrated.{pre,regular,after}Market (KRX+NXT 통합, 정규장 09:00~15:30),
+    미장은 today.{day,pre,regular,after}Market. 휴장일은 null 이다.
+    미장 정규장은 자정을 넘어 '전 영업일'에 속하므로 전일·당일·익일을 다 본다.
     시각이 응답에 있으므로 서머타임·휴장일·조기폐장을 코드가 외울 필요가 없다.
     """
     node = body.get("result", body) if isinstance(body, dict) else None
@@ -109,6 +112,8 @@ def calendar_sessions(body) -> list[tuple[datetime, datetime]] | None:
             if name not in day:
                 continue
             known = True
+            if name not in TRADE_SESSIONS:
+                continue
             sess = day[name]
             if not isinstance(sess, dict):
                 continue                      # 그 세션은 오늘 없다
@@ -230,10 +235,9 @@ class TossFeed:
         r.raise_for_status()
 
     def is_open(self, market: str | None = None) -> bool:
-        """토스가 주문을 받는 세션이면 열림. 정규장만이 아니라 시간외 세션 전부다.
+        """정규장이면 열림 — 국장 09:00~15:30, 미장 23:30~06:00(서머타임 22:30~05:00).
 
-        국장 08:00~20:00(KRX+NXT), 미장 데이·프리·정규·애프터를 합치면 평일은 거의
-        하루 종일 어느 한쪽이 열려 있다. 세션 시각은 토스 장 운영 달력이 정한다.
+        세션 시각은 토스 장 운영 달력이 정한다. 프리·애프터·데이마켓은 닫힌 것으로 본다.
         달력을 못 읽으면 정규장 시각과 요일로 물러난다 — 이때는 공휴일을 못 거른다.
         """
         if market is None:

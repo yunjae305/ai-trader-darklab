@@ -1244,8 +1244,9 @@ def watch_reacts_on_every_trade_tick():
         C.WATCH_SECONDS = saved_poll
 
 
-def market_is_open_whenever_toss_takes_orders():
-    """정규장만이 아니라 토스가 주문을 받는 시간외 세션 전부에서 돈다. 시각은 토스 달력이 정한다."""
+def markets_trade_only_in_regular_sessions():
+    """국장·미장 모두 정규장에만 돈다 (사용자 결정). 프리·애프터·데이마켓은 토스가 주문을 받아도
+    닫힌 것으로 본다. 시각은 토스 달력이 정한다 — 서머타임·휴장일을 코드가 외우지 않는다."""
     from datetime import datetime as _dt
     def day(date, nxt):
         s = lambda a, b: {"startTime": f"{date}T{a}:00+09:00", "endTime": f"{b}:00+09:00"}
@@ -1261,7 +1262,8 @@ def market_is_open_whenever_toss_takes_orders():
     cal = {"KR": {"result": {"previousBusinessDay": kr24, "today": kr25, "nextBusinessDay": kr26}},
            "US": {"result": {"previousBusinessDay": us24, "today": us25, "nextBusinessDay": us26}}}
 
-    assert len(data.calendar_sessions(cal["KR"])) == 9 and len(data.calendar_sessions(cal["US"])) == 12
+    assert len(data.calendar_sessions(cal["KR"])) == 3 and len(data.calendar_sessions(cal["US"])) == 3, \
+        "정규장 말고 다른 세션도 열린 것으로 셌다"
     assert data.calendar_sessions({"result": {"today": {"foo": 1}}}) is None, "모르는 형태를 추측했다"
     assert data.calendar_sessions({"isOpen": True}) is None
 
@@ -1270,14 +1272,15 @@ def market_is_open_whenever_toss_takes_orders():
     saved_dt, saved_uni = data.datetime, C.UNIVERSE
     C.UNIVERSE = ["005930", "AAPL"]
     try:
-        for when, kr, us in (("2026-03-25T07:30", False, False),   # 둘 다 쉬는 유일한 한 시간
-                             ("2026-03-25T08:10", True, False),    # 국장 NXT 프리마켓
-                             ("2026-03-25T12:00", True, True),     # 국장 정규 + 미장 데이마켓
-                             ("2026-03-25T16:55", True, False),    # 국장 애프터, 미장 데이·프리 사이
-                             ("2026-03-25T18:00", True, True),     # 국장 애프터 + 미장 프리
+        for when, kr, us in (("2026-03-25T07:30", False, False),
+                             ("2026-03-25T08:10", False, False),   # 국장 NXT 프리마켓 — 안 한다
+                             ("2026-03-25T09:00", True, False),    # 국장 정규 개장
+                             ("2026-03-25T12:00", True, False),    # 국장 정규, 미장 데이마켓 — 미장은 안 한다
+                             ("2026-03-25T15:30", False, False),   # 국장 마감
+                             ("2026-03-25T18:00", False, False),   # 국장 애프터 + 미장 프리 — 둘 다 안 한다
                              ("2026-03-25T23:00", False, True),    # 미장 정규
                              ("2026-03-26T03:00", False, True),    # 자정 넘은 미장 정규
-                             ("2026-03-26T06:00", False, True)):   # 미장 애프터
+                             ("2026-03-26T06:00", False, False)):  # 미장 애프터 — 안 한다
             t = _dt.fromisoformat(when + ":00+09:00")
             class Frozen(_dt):
                 @classmethod
@@ -1470,7 +1473,7 @@ CHECKS = [
     ("토스로 국장·미장 매수·매도가 끝까지 간다", toss_buys_and_sells_both_markets),
     ("감시가 닫힌 시장 보유를 안 잰다", watch_ignores_holdings_in_a_closed_market),
     ("감시는 체결 한 건에 반응하고 끊기면 다시 붙는다", watch_reacts_on_every_trade_tick),
-    ("토스가 주문을 받는 시간외 세션에도 돈다", market_is_open_whenever_toss_takes_orders),
+    ("국장·미장 모두 정규장에만 돈다", markets_trade_only_in_regular_sessions),
     ("주문 현황이 토스 원장 그대로다", toss_orders_screen_shows_the_ledger),
     ("3.4주 매도는 정수 3주를 먼저 판다", mixed_fractional_sell_sends_whole_shares_first),
     ("앱 설정 때문에 거부되면 할 일을 알린다", app_only_setting_rejection_says_what_to_do),

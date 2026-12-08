@@ -121,7 +121,7 @@ def _feed() -> list[tuple[str, str, str]]:
         return [(status, "시세", f"토스 — {len(live)}/{len(C.UNIVERSE[:3])}종목 응답 {live}"),
                 (WARN, "장 운영", ("열림" if feed.is_open() else "닫힘 (사이클은 건너뛴다)")
                  + f" · 국장 {'열림' if feed.is_open('KR') else '닫힘'}"
-                 f" / 미장 {'열림' if feed.is_open('US') else '닫힘'} (토스 장 운영 달력, 시간외 포함)")]
+                 f" / 미장 {'열림' if feed.is_open('US') else '닫힘'} (토스 장 운영 달력, 정규장만)")]
     except Exception as exc:
         return [(NO, "시세", f"{type(exc).__name__}: {str(exc)[:140]}")]
 
