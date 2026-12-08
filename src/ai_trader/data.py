@@ -6,6 +6,7 @@ news()        — 구글 뉴스 RSS (키 불필요). 실시간 헤드라인.
 """
 from __future__ import annotations
 
+import json
 import math
 import os
 import random
@@ -296,6 +297,87 @@ class TossFeed:
 
     def advance(self) -> bool:
         return False
+
+    def trade_stream(self) -> "TossTradeStream | None":
+        """실시간 체결 구독. websockets 가 없으면 None — 감시는 REST 폴링으로 물러난다."""
+        try:
+            import websockets.sync.client  # noqa: F401
+        except ImportError:
+            return None
+        return TossTradeStream(self._auth)
+
+
+def _ws_connect(url: str, headers: dict):
+    from websockets.sync.client import connect
+    return connect(url, additional_headers=headers, open_timeout=10)
+
+
+class TossTradeStream:
+    """토스 실시간 체결(웹소켓 `trade:{kr|us}`). 체결이 날 때마다 (종목, 체결가) 를 내준다.
+
+    구독은 선언형이다 — 보내는 JSON 배열 하나가 현재 구독 전체다(빈 배열 = 전체 해제).
+    구독 직후 첫 시세는 오지 않으므로 시작가는 호출부가 REST 로 잡는다.
+    서버는 클라이언트가 180 초 조용하면 끊는다 — 60 초마다 텍스트 PING 을 보낸다.
+    """
+    PING_EVERY = 60
+
+    def __init__(self, auth, connect=None):
+        self._auth, self._connect = auth, connect or _ws_connect
+        self.ws, self.subscribed, self._token, self._pinged = None, set(), None, 0.0
+
+    def open(self, symbols) -> None:
+        self._token = self._auth.token()
+        try:
+            self.ws = self._connect(C.TOSS_WS, {"Authorization": f"Bearer {self._token}"})
+        except Exception as exc:
+            # handshake 401 = 다른 곳에서 새 토큰을 받아 이 토큰이 죽었다
+            if getattr(getattr(exc, "response", None), "status_code", None) == 401:
+                self._auth.drop_token(self._token)
+            raise
+        self._pinged = time.time()
+        self.subscribe(symbols)
+
+    def subscribe(self, symbols) -> None:
+        decl = [{"type": f"trade:{m.lower()}",
+                 "codes": sorted(s for s in symbols if C.market_of(s) == m)}
+                for m in C.MARKETS]
+        self.ws.send(json.dumps([d for d in decl if d["codes"]]))
+        self.subscribed = set(symbols)
+
+    def next_tick(self, timeout: float) -> tuple[str, float] | None:
+        """체결 하나를 기다린다. timeout 안에 없으면 None. 끊기거나 서버가 거절하면 예외."""
+        if time.time() - self._pinged >= self.PING_EVERY:
+            self.ws.send("PING")
+            self._pinged = time.time()
+        try:
+            raw = self.ws.recv(timeout=timeout)
+        except TimeoutError:
+            return None
+        msg = json.loads(raw)
+        kind = msg.get("type")
+        if kind == "error":
+            code = (msg.get("error") or {}).get("code") or "unknown"
+            if code == "auth-revoked":
+                self._auth.drop_token(self._token)
+            raise ConnectionError(f"토스 웹소켓 {code}")  # 다시 연결하고 다시 선언한다
+        if kind == "subscriptions" and msg.get("rejected"):
+            from . import journal
+            journal.jot("incidents", {"kind": "ws_rejected", "detail": msg["rejected"]})
+        topic = str(msg.get("topic") or "")
+        if kind != "message" or not topic.startswith("trade:"):
+            return None                       # ack · pong
+        try:
+            return topic.split(":", 2)[2], float((msg.get("data") or {}).get("price") or 0)
+        except (IndexError, ValueError):
+            return None
+
+    def close(self) -> None:
+        try:
+            if self.ws is not None:
+                self.ws.close()
+        except Exception:
+            pass
+        self.ws, self.subscribed = None, set()
 
 
 def news(symbol: str, limit: int = 4, ttl: int = 900) -> list[dict]:

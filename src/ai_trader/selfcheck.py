@@ -1153,6 +1153,94 @@ def watch_ignores_holdings_in_a_closed_market():
     assert _loop.watch(B(), F(), 4) == "", "닫힌 시장 보유의 어제 종가로 익절을 걸었다"
 
 
+def watch_reacts_on_every_trade_tick():
+    """토스 키가 있으면 감시는 주기가 없다 — 웹소켓 체결 한 건에 손절이 나간다.
+    끊기면 다시 붙고, 토큰이 죽었다는 프레임이면 토큰을 버리고 새로 받는다."""
+    import json as _json
+    from . import loop as _loop
+
+    class WS:
+        def __init__(self, frames): self.frames, self.sent, self.closed = list(frames), [], False
+        def send(self, m): self.sent.append(m)
+        def recv(self, timeout=None):
+            if not self.frames:
+                raise TimeoutError
+            return _json.dumps(self.frames.pop(0))
+        def close(self): self.closed = True
+
+    tick = lambda px: {"type": "message", "topic": "trade:kr:005930", "data": {
+        "price": str(px), "volume": "3", "timestamp": "2026-03-25T09:30:42+09:00",
+        "currency": "KRW"}}
+    ack = {"type": "subscriptions", "subscribed": ["trade:kr:005930"], "rejected": []}
+
+    class Auth:
+        def __init__(self): self.dropped = []
+        def token(self): return "t%d" % len(self.dropped)
+        def drop_token(self, tok): self.dropped.append(tok)
+
+    def run(sockets, rest=100_000.0):
+        auth, opened = Auth(), []
+        def connect(url, headers):
+            assert url == C.TOSS_WS and headers["Authorization"].startswith("Bearer "), headers
+            if not sockets:
+                raise ConnectionRefusedError("웹소켓 불통")
+            opened.append(sockets.pop(0))
+            return opened[-1]
+        class Feed:
+            def trade_stream(self): return data.TossTradeStream(auth, connect=connect)
+            def prices(self, syms): return {s: rest for s in syms}   # REST 시세
+            def is_open(self): return True
+            def is_open_for(self, s): return True
+        b = bk.PaperBroker.fresh(10_000_000)
+        b.save = lambda *a, **k: None          # 점검이 실제 장부를 덮지 않게
+        b.buy("005930", "STABLE", 10, 100_000)
+        started = _time.time()
+        woke = _loop.watch(b, Feed(), 60)
+        return woke, _time.time() - started, b, auth, opened
+
+    import time as _time
+    # 1) 체결 99,000 은 넘기고 80,000(-20%) 에서 바로 손절 — 60 초 창을 기다리지 않는다.
+    woke, took, b, auth, opened = run([WS([ack, tick(99_000), tick(80_000)])])
+    assert woke == "stop_loss" and "005930" not in b.positions, (woke, b.positions)
+    assert took < 5, f"체결이 왔는데 {took:.1f}초 걸렸다"
+    assert _json.loads(opened[0].sent[0]) == [{"type": "trade:kr", "codes": ["005930"]}], opened[0].sent
+    assert opened[0].closed, "연결을 안 닫았다 — 계정당 2개 한도에서 다음 연결이 밀린다"
+
+    # 2) 토큰 무효 프레임 → 토큰 버리고 다시 연결 → 그 연결의 체결로 손절
+    revoked = {"type": "error", "error": {"code": "auth-revoked", "message": "토큰 만료"}}
+    woke, took, b, auth, opened = run([WS([ack, revoked]), WS([ack, tick(80_000)])])
+    assert woke == "stop_loss", woke
+    assert len(opened) == 2 and auth.dropped == ["t0"], (len(opened), auth.dropped)
+    assert took < 5, f"재연결이 {took:.1f}초 걸렸다"
+
+    # 3) 웹소켓이 아예 안 붙어도 손을 놓지 않는다 — REST 로 본 손절선 이탈을 잡는다.
+    #    (시작가 확인이 이미 잡으므로, 시작가는 멀쩡하고 그 뒤에 떨어지는 경우를 본다)
+    calls = {"n": 0}
+    def falling(syms):
+        calls["n"] += 1
+        return {s: 100_000.0 if calls["n"] == 1 else 80_000.0 for s in syms}
+    saved_poll = C.WATCH_SECONDS
+    C.WATCH_SECONDS = 1
+    try:
+        auth, opened = Auth(), []
+        class Dead:
+            def trade_stream(self):
+                return data.TossTradeStream(auth, connect=lambda u, h: (_ for _ in ()).throw(
+                    ConnectionRefusedError("웹소켓 불통")))
+            prices = staticmethod(falling)
+            def is_open(self): return True
+            def is_open_for(self, s): return True
+        b = bk.PaperBroker.fresh(10_000_000)
+        b.save = lambda *a, **k: None
+        b.buy("005930", "STABLE", 10, 100_000)
+        started = _time.time()
+        woke = _loop.watch(b, Dead(), 60)
+        assert woke == "stop_loss", f"웹소켓이 죽자 감시도 죽었다: {woke!r}"
+        assert _time.time() - started < 10, f"{_time.time() - started:.1f}초 걸렸다"
+    finally:
+        C.WATCH_SECONDS = saved_poll
+
+
 def market_is_open_whenever_toss_takes_orders():
     """정규장만이 아니라 토스가 주문을 받는 시간외 세션 전부에서 돈다. 시각은 토스 달력이 정한다."""
     from datetime import datetime as _dt
@@ -1282,6 +1370,7 @@ CHECKS = [
     ("토스 체결은 원장에서 읽는다", toss_fills_are_read_from_the_ledger),
     ("토스로 국장·미장 매수·매도가 끝까지 간다", toss_buys_and_sells_both_markets),
     ("감시가 닫힌 시장 보유를 안 잰다", watch_ignores_holdings_in_a_closed_market),
+    ("감시는 체결 한 건에 반응하고 끊기면 다시 붙는다", watch_reacts_on_every_trade_tick),
     ("토스가 주문을 받는 시간외 세션에도 돈다", market_is_open_whenever_toss_takes_orders),
     ("주문 현황이 토스 원장 그대로다", toss_orders_screen_shows_the_ledger),
 ]

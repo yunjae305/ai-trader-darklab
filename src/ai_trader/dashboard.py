@@ -97,6 +97,8 @@ def guardrails() -> dict:
         "stop_loss_pct": round(C.STOP_LOSS_PCT, 2),
         "take_profit_pct": round(C.TAKE_PROFIT_PCT, 2),
         "watch_seconds": C.WATCH_SECONDS,
+        # 토스 키가 있으면 감시는 웹소켓 체결마다 돈다. 없을 때(합성 시장)만 폴링 주기가 있다.
+        "watch_label": "실시간 체결" if C.have_broker_keys() else f"{C.WATCH_SECONDS}초",
         "kr_sessions": list(data.KR_SESSIONS),
         "daily_loss_kill_pct": round(-C.DAILY_LOSS_KILL_PCT * 100, 2),
         "max_orders_per_cycle": C.MAX_ORDERS_PER_CYCLE,

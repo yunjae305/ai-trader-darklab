@@ -116,56 +116,138 @@ def enforce_stop_loss(broker, prices: dict[str, float]) -> list[dict]:
     return out
 
 
+def _react(broker, prices: dict[str, float], base: dict[str, float]) -> str:
+    """보유 시세 한 번으로 사건을 잰다. 판단이 필요한 사건이면 그 이유, 아니면 빈 문자열."""
+    if broker.check_kill_switch(prices):
+        journal.jot("incidents", {"kind": "kill_switch", "detail": "감시 중 당일 손실 한도"})
+        return "kill_switch"
+    if enforce_stop_loss(broker, prices):
+        return "stop_loss"            # 현금이 생겼다 — 무엇을 할지는 brain 이 정한다
+
+    for pos in broker.positions.values():
+        now = prices.get(pos.symbol)
+        if not now:
+            continue
+        pnl = (now - pos.avg) / pos.avg * 100
+        if pnl >= C.TAKE_PROFIT_PCT:
+            journal.jot("incidents", {"kind": "take_profit_reached",
+                                      "symbol": pos.symbol, "pnl_pct": round(pnl, 2)})
+            return f"take_profit:{pos.symbol}"
+        first = base.setdefault(pos.symbol, now)
+        jolt = (now - first) / first * 100
+        if abs(jolt) >= C.WATCH_JOLT_PCT:
+            journal.jot("incidents", {"kind": "price_jolt", "symbol": pos.symbol,
+                                      "detail": f"감시 중 {jolt:+.2f}%"})
+            return f"jolt:{pos.symbol}"
+    return ""
+
+
+def _held(broker, feed) -> list[str]:
+    # 닫힌 시장의 보유는 보지 않는다. 미장 시간에 국장 보유를 어제 종가로 재면
+    # 익절·손절이 계속 다시 걸려 LLM 을 밤새 깨우고, 닫힌 시장에 주문을 낸다.
+    return [p.symbol for p in broker.positions.values() if data.feed_open_for(feed, p.symbol)]
+
+
+def _rest_prices(feed, held: list[str]) -> dict[str, float]:
+    if not held:
+        return {}
+    try:
+        return {s: v for s, v in feed.prices(held).items() if v > 0 and s in held}
+    except Exception:
+        return {}                     # 조회 실패는 사건이 아니다
+
+
 def watch(broker, feed, seconds: int) -> str:
-    """사이클 사이를 자지 않고 호가창을 본다. 사람이 화면 앞에 앉아 있는 자리다.
+    """사이클 사이를 자지 않고 시세를 본다. 사람이 화면 앞에 앉아 있는 자리다.
 
-    여기서는 LLM 을 부르지 않는다 — 그래서 3초마다 돌아도 비용이 0이고, 손절 반응이
-    다음 사이클(최대 15분)이 아니라 몇 초로 줄어든다. 판단이 필요한 사건을 만나면
-    남은 시간을 버리고 그 이유를 돌려준다. 무사히 다 기다렸으면 빈 문자열이다.
+    여기서는 LLM 을 부르지 않는다 — 비용이 0 이고, 손절 반응이 다음 사이클(최대 15분)이
+    아니라 체결 한 건으로 줄어든다. 판단이 필요한 사건을 만나면 남은 시간을 버리고
+    그 이유를 돌려준다. 무사히 다 기다렸으면 빈 문자열이다.
 
-    시세 조회가 실패해도 멈추지 않는다. 한 번 못 봤다고 장을 놓치는 것보다,
-    다음 3초에 다시 보는 편이 낫다.
+    토스 키가 있으면 웹소켓 실시간 체결을 받아 **체결마다** 잰다. 합성 시장이나
+    웹소켓을 못 쓸 때만 WATCH_SECONDS 마다 REST 로 묻는다.
     """
+    stream = feed.trade_stream() if hasattr(feed, "trade_stream") else None
+    if stream is None:
+        return _watch_poll(broker, feed, seconds)
+    try:
+        return _watch_stream(broker, feed, stream, seconds)
+    finally:
+        stream.close()                # 계정당 연결 2개 한도 — 남겨 두면 다음 연결이 밀어낸다
+
+
+def _watch_poll(broker, feed, seconds: int) -> str:
     deadline = time.time() + seconds
     base: dict[str, float] = {}
     while time.time() < deadline:
         time.sleep(min(C.WATCH_SECONDS, max(0.0, deadline - time.time())))
-        # 닫힌 시장의 보유는 보지 않는다. 미장 시간에 국장 보유를 어제 종가로 재면
-        # 익절·손절이 몇 초마다 다시 걸려 LLM 을 밤새 깨우고, 닫힌 시장에 주문을 낸다.
-        held = [p.symbol for p in broker.positions.values()
-                if data.feed_open_for(feed, p.symbol)]
+        held = _held(broker, feed)
         if not held:
             continue                      # 들고 있는 게 없으면 볼 것도 없다
-        try:
-            prices = {s: v for s, v in feed.prices(held).items() if v > 0 and s in held}
-        except Exception:
-            continue                      # 조회 실패는 사건이 아니다
+        prices = _rest_prices(feed, held)
         if not prices:
             continue
         if not feed.is_open():
             return "market_closed"
+        woke = _react(broker, prices, base)
+        if woke:
+            return woke
+    return ""
 
-        if broker.check_kill_switch(prices):
-            journal.jot("incidents", {"kind": "kill_switch", "detail": "감시 중 당일 손실 한도"})
-            return "kill_switch"
-        if enforce_stop_loss(broker, prices):
-            return "stop_loss"            # 현금이 생겼다 — 무엇을 할지는 brain 이 정한다
 
-        for pos in broker.positions.values():
-            now = prices.get(pos.symbol)
-            if not now:
+STREAM_RECHECK = 60   # 볼 종목(열린 시장의 보유)을 다시 정하는 간격. 가격 반응과는 무관하다.
+
+
+def _watch_stream(broker, feed, stream, seconds: int) -> str:
+    """체결이 올 때마다 잰다. 끊기면 그 사이는 REST 폴링으로 메우고 1→2→4… 초 뒤 다시 붙는다."""
+    import random
+    deadline = time.time() + seconds
+    base: dict[str, float] = {}
+    prices: dict[str, float] = {}
+    checked, backoff = 0.0, 1.0
+    while time.time() < deadline:
+        try:
+            if time.time() - checked >= STREAM_RECHECK or stream.ws is None:
+                checked = time.time()
+                if not feed.is_open():
+                    return "market_closed"
+                held = _held(broker, feed)
+                if stream.ws is None or set(held) != stream.subscribed:
+                    # 웹소켓은 첫 시세를 주지 않는다 — 시작가는 REST 로 잡고 한 번 잰다.
+                    prices = _rest_prices(feed, held)
+                    woke = _react(broker, prices, base) if prices else ""
+                    if woke:
+                        return woke
+                    if stream.ws is None:
+                        if held:
+                            stream.open(held)
+                    else:
+                        stream.subscribe(held)
+            if stream.ws is None:          # 열린 시장에 보유가 없다 — 볼 것이 없다
+                time.sleep(max(0.0, min(deadline, checked + STREAM_RECHECK) - time.time()))
                 continue
-            pnl = (now - pos.avg) / pos.avg * 100
-            if pnl >= C.TAKE_PROFIT_PCT:
-                journal.jot("incidents", {"kind": "take_profit_reached",
-                                          "symbol": pos.symbol, "pnl_pct": round(pnl, 2)})
-                return f"take_profit:{pos.symbol}"
-            first = base.setdefault(pos.symbol, now)
-            jolt = (now - first) / first * 100
-            if abs(jolt) >= C.WATCH_JOLT_PCT:
-                journal.jot("incidents", {"kind": "price_jolt", "symbol": pos.symbol,
-                                          "detail": f"감시 중 {jolt:+.2f}%"})
-                return f"jolt:{pos.symbol}"
+            tick = stream.next_tick(timeout=max(0.05, min(1.0, deadline - time.time())))
+            if tick is None:
+                continue
+            sym, px = tick
+            if px <= 0 or sym not in stream.subscribed:
+                continue
+            backoff = 1.0
+            prices[sym] = px
+            woke = _react(broker, prices, base)
+            if woke:
+                return woke
+        except Exception as exc:
+            if backoff == 1.0:            # 연속 실패는 처음 한 번만 남긴다 — 기록이 묻히지 않게
+                journal.jot("incidents", {"kind": "ws_disconnected",
+                                          "detail": f"{type(exc).__name__}: {str(exc)[:160]}"})
+            stream.close()
+            # 다시 붙기 전까지 손을 놓지 않는다 — 그 사이는 WATCH_SECONDS 마다 REST 로 본다.
+            wait = min(backoff * (1 + random.random() * 0.2), max(0.0, deadline - time.time()))
+            woke = _watch_poll(broker, feed, wait)
+            if woke:
+                return woke
+            backoff = min(backoff * 2, 60.0)
     return ""
 
 
