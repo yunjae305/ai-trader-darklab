@@ -1021,7 +1021,7 @@ def orders_route_by_market():
     # 키가 없는 시장은 조용히 넘어가지 않고 이유를 말해야 한다
     for market, cls in bk.VENUES.items():
         why = cls.unavailable()
-        have = C.have_kiwoom_keys() if market == "KR" else C.have_broker_keys()
+        have = C.have_kiwoom_keys() if cls is bk.KiwoomVenue else C.have_broker_keys()
         assert bool(why) != have, f"{market} 창구의 가용 판정이 키 상태와 어긋난다: {why!r}"
 
     # 창구가 없는 시장 주문은 장부를 건드리기 전에 막혀야 한다
@@ -1098,6 +1098,105 @@ def paper_never_trades_on_real_orders():
     assert bk.make_broker(paper=True).mode == "paper", "모의투자가 실계좌 브로커를 잡았다"
 
 
+
+def toss_token_is_shared_not_fought_over():
+    """토스는 클라이언트당 토큰 하나만 살린다. 창구·피드·대시보드가 각자 발급하면
+    서로의 토큰을 token-revoked 로 죽인다 — 발급은 한 번, 401 이면 그때 다시."""
+    import requests as _rq
+    saved = (C.LAB, C.TOSS_CLIENT_ID, bk.requests.post)
+    issued = []
+
+    class Resp:
+        status_code = 200
+        def raise_for_status(self): pass
+        def json(self): return {"access_token": f"tok{len(issued)}", "expires_in": 3600}
+
+    def fake_post(url, **kw):
+        issued.append(kw["data"]["client_id"])
+        return Resp()
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            C.LAB, C.TOSS_CLIENT_ID = Path(tmp), "cid-A"
+            bk.requests.post = fake_post
+            a, b, k = bk.TossVenue(), bk.TossVenue(), bk.TossKRVenue()
+            assert a.token() == b.token() == k.token() == "tok1", "창구마다 토큰을 따로 받았다"
+            assert len(issued) == 1, f"토큰을 {len(issued)}번 발급했다"
+            # 401 을 받은 토큰만 버리고 다시 받는다
+            r = _rq.Response(); r.status_code = 401
+            r.request = _rq.Request("GET", "http://x",
+                                    headers={"Authorization": "Bearer tok1"}).prepare()
+            a._on_response(r)
+            assert b.token() == "tok2" and len(issued) == 2, "401 뒤에 새 토큰을 안 받았다"
+            bk.TossVenue.drop_token("tok1")   # 이미 바뀐 토큰을 지우라는 요청은 무시한다
+            assert a.token() == "tok2" and len(issued) == 2, "남의 새 토큰을 지웠다"
+            # 키를 바꾸면 옛 키의 토큰을 쓰지 않는다
+            C.TOSS_CLIENT_ID = "cid-B"
+            assert a.token() == "tok3" and issued[-1] == "cid-B", "옛 키의 토큰을 썼다"
+            mode = (Path(tmp) / "toss_token.json").stat().st_mode & 0o777
+            assert mode == 0o600, f"토큰 파일 권한이 {oct(mode)}"
+    finally:
+        C.LAB, C.TOSS_CLIENT_ID, bk.requests.post = saved
+
+
+def toss_alone_trades_both_markets():
+    """토스 키만 넣어도 국내 주문이 나가야 한다. 키움이 없다고 국내를 전부 거절하면
+    기본 유니버스(국내)에서는 아무것도 못 산다."""
+    assert bk.VENUES["KR"] is (bk.KiwoomVenue if C.have_kiwoom_keys() else bk.TossKRVenue)
+    assert bk.TossKRVenue.market == "KR" and bk.TossKRVenue.CURRENCY == "KRW"
+    assert bk.TossVenue.CURRENCY == "USD"
+
+    body = bk.TossKRVenue.order_body("005930", "BUY", 3, 70_050)
+    assert body["orderType"] == "LIMIT" and body["quantity"] == "3", body
+    assert body["price"] == "70000", f"호가단위(100원)에 안 맞췄다: {body['price']}"
+    assert bk.TossKRVenue.order_body("005930", "SELL", 1, 1_234)["price"] == "1234"
+    for bad in (0, 1.5):
+        try:
+            bk.TossKRVenue.order_body("005930", "BUY", bad, 70_000)
+        except bk.Rejected:
+            continue
+        raise AssertionError(f"국내에 {bad} 주 주문을 만들었다")
+
+    # 보유 응답은 두 시장이 섞여 온다 — 각 창구는 자기 시장만 가져가야 한다
+    rows = {"result": {"items": [
+        {"symbol": "005930", "marketCountry": "KR", "quantity": "10",
+         "averagePurchasePrice": "70000"},
+        {"symbol": "AAPL", "marketCountry": "US", "quantity": "0.5",
+         "averagePurchasePrice": "190.1"}]}}
+    kr, us = bk.TossKRVenue(), bk.TossVenue()
+    kr.holdings = us.holdings = lambda: rows
+    assert [p["symbol"] for p in kr.positions()] == ["005930"], kr.positions()
+    assert [p["symbol"] for p in us.positions()] == ["AAPL"], us.positions()
+
+
+def toss_fills_are_read_from_the_ledger():
+    """토스 접수는 체결이 아니다. 지정가가 안 닿았으면 장부가 움직이면 안 된다."""
+    def venue(status, filled, avg=None, qty="10"):
+        v = bk.TossKRVenue()
+        v.CONFIRM_WAIT = 0
+        v.order_detail = lambda oid: {"result": {
+            "orderId": oid, "status": status, "quantity": qty,
+            "execution": {"filledQuantity": str(filled), "averageFilledPrice": avg}}}
+        return v
+    sent = {"ord_no": "OID-1", "venue": "토스증권(국내)"}
+
+    b = bk.PaperBroker.fresh(10_000_000)
+    cash = dict(b.cash)
+    fill = bk._settle(b, venue("PENDING", 0), sent, "005930", "STABLE", "BUY", 10, 70_000)
+    assert not b.positions and b.cash == cash, "미체결 지정가가 보유가 됐다"
+    conf = fill["confirm"]
+    assert conf["state"] == "ACCEPTED" and conf["open_qty"] == 10, conf
+
+    bk._settle(b, venue("PARTIAL_FILLED", 4, "69900"), sent, "005930", "STABLE", "BUY", 10, 70_000)
+    assert b.positions["005930"].qty == 4, "부분체결 수량이 아닌 요청 수량이 들어갔다"
+    assert b.positions["005930"].avg == 69_900, "체결가가 아닌 관측가로 적었다"
+
+    c = venue("REJECTED", 0).confirm(sent, "005930", 10, 70_000)
+    assert c["state"] == "REJECTED" and c["open_qty"] == 0, c
+    c = venue("FILLED", 10, None).confirm(sent, "005930", 10, 70_000)
+    assert c["state"] == "UNKNOWN" and c["filled_qty"] == 0, "체결가 없이 체결을 지어냈다"
+    c = venue("FILLED", 10, "70100").confirm({}, "005930", 10, 70_000)
+    assert c["state"] == "UNKNOWN", "주문번호도 없이 체결을 확인했다"
+
 CHECKS = [
     ("6:4 슬리브 현금은 섞이지 않는다", sleeves_are_separate),
     ("한 종목 20% 상한이 지켜진다", position_cap_holds),
@@ -1144,6 +1243,9 @@ CHECKS = [
     ("Claude 한도 초과 시 Codex가 이어받는다", claude_limit_falls_back_to_codex),
     ("장 마감 판정이 추측을 안 한다", market_gate_knows_when_it_is_guessing),
     ("모의투자는 실주문을 안 낸다", paper_never_trades_on_real_orders),
+    ("토스 토큰을 프로세스끼리 안 뺏는다", toss_token_is_shared_not_fought_over),
+    ("토스 키만으로 국내·해외가 다 나간다", toss_alone_trades_both_markets),
+    ("토스 체결은 원장에서 읽는다", toss_fills_are_read_from_the_ledger),
 ]
 
 

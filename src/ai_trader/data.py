@@ -192,11 +192,15 @@ class TossFeed:
 
     def _get(self, path: str, **params):
         for _ in range(3):
+            token = self._auth.token()
             r = self.session.get(f"{C.TOSS_BASE}{path}",
-                                 headers={"Authorization": f"Bearer {self._auth.token()}"},
+                                 headers={"Authorization": f"Bearer {token}"},
                                  params=params, timeout=10)
             if r.status_code == 429:  # 토스가 재시도 시점을 헤더로 알려준다
                 time.sleep(min(float(r.headers.get("Retry-After", 1)), 5))
+                continue
+            if r.status_code == 401:  # 다른 곳에서 새 토큰을 받아 이 토큰이 죽었다
+                self._auth.drop_token(token)
                 continue
             r.raise_for_status()
             return r.json()

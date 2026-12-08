@@ -23,6 +23,9 @@
 
 ## 설치
 
+> **서버에 올려 24시간 돌리려면 [`deploy/oracle/README.md`](deploy/oracle/README.md)** —
+> 오라클 무료 서버 + HTTPS 대시보드 + 부팅 자동 시작 + 주간 자동 학습을 스크립트 하나로 올린다.
+
 ```bash
 pip3 install --user anthropic mlflow requests yfinance pandas
 export PYTHONPATH=src
@@ -39,7 +42,7 @@ python3 -m ai_trader.dashboard --lan     # 폰에서 보는 대시보드
 | 넣는 것 | 없으면 |
 |---|---|
 | `TOSS_CLIENT_ID` / `TOSS_CLIENT_SECRET` | 해외 주문 불가 · 시세가 합성으로 |
-| `APP_KEY_MOCK` / `APP_SECRET_MOCK` (키움 모의) | 국내 주문 불가 |
+| `APP_KEY_MOCK` / `APP_SECRET_MOCK` (키움 모의) | 국내 주문은 토스로 (토스 키도 없으면 불가) |
 | `DART_API_KEY` | 국내 종목 상세실적을 못 봄 |
 | `ANTHROPIC_API_KEY` | Claude CLI, 이어서 Codex CLI 사용; 둘 다 없으면 퀀트 점수로 매매 |
 
@@ -113,7 +116,8 @@ python3 -m ai_trader.walkforward --train-years 3 --blind-years 1 --live-years 1
 
 | 종목 | 시장 | 창구 | 돈이 걸리나 |
 |---|---|---|---|
-| `005930` (6자리 숫자) | KR | **키움증권** | `KIWOOM_MODE=demo` 면 **안 걸림** (모의투자 서버) |
+| `005930` (6자리 숫자) | KR | **키움증권** (키움 키가 있을 때) | `KIWOOM_MODE=demo` 면 **안 걸림** (모의투자 서버) |
+| `005930` (6자리 숫자) | KR | **토스증권** (키움 키가 없을 때) | 걸림 — `AI_TRADER_LIVE=1` 이어야 나간다 |
 | `AAPL` (영문 티커) | US | **토스증권** | 걸림 — 토스는 모의투자 서버가 없다 |
 
 `RoutedBroker` 가 종목마다 창구를 고른다. 회계·가드레일(슬리브·20% 상한·손절 -15%·킬스위치)은
@@ -121,6 +125,9 @@ python3 -m ai_trader.walkforward --train-years 3 --blind-years 1 --live-years 1
 
 - 키움 `demo` 주문은 돈이 걸리지 않으므로 `AI_TRADER_LIVE` 없이 나간다. `real` 은 있어야 나간다.
 - 토스 주문은 언제나 `AI_TRADER_LIVE=1` 이 있어야 나간다.
+- 토스 주문도 접수 뒤 `GET /api/v1/orders/{orderId}` 로 **실제 체결 수량·평균가**를 읽어 그만큼만 장부에 넣는다.
+  미체결로 남은 지정가는 장이 다시 열릴 때 `sync()` 가 원장과 맞춘다.
+- 토스는 클라이언트당 토큰 하나만 살린다. 루프·대시보드·봇이 `lab/toss_token.json` 하나를 같이 쓴다.
 - **키가 없는 시장의 주문은 거절된다.** 조용히 넘어가지 않는다 — 안 나간 주문을 체결된 것처럼
   장부에 적으면 그 뒤 모든 숫자가 거짓말이 된다. 한 시장 키만 있으면 그 시장만 돈다.
 - **시세도 주문과 같은 창구에서 받는다.** 토스는 국내·해외를 다 주므로 토스 키만 있으면 토스

@@ -41,6 +41,15 @@ def _alive(pid: int | None) -> bool:
         os.kill(pid, 0)
     except (OSError, ProcessLookupError):
         return False
+    # 재부팅 뒤 engine.json 의 옛 pid 를 다른 프로세스가 받았을 수 있다. 그걸 루프로 보면
+    # 부팅 자동 시작이 "이미 돌고 있다"로 거절된다. 리눅스에서는 실제 명령줄로 확인한다.
+    cmdline = f"/proc/{pid}/cmdline"
+    if os.path.exists(cmdline):
+        try:
+            with open(cmdline, "rb") as fh:
+                return b"ai_trader.loop" in fh.read()
+        except OSError:
+            return False
     return True
 
 
@@ -52,7 +61,8 @@ def _argv() -> tuple[list[str], str]:
         mode = "모의 — 국내 키움 / 해외 로컬원장 / 토스 시세"
     elif C.LIVE_TRADING and (C.have_broker_keys() or C.have_kiwoom_keys()):
         args += ["--live", "--live-data"]
-        mode = "실계좌 (국내 키움 / 해외 토스)"
+        from .broker import VENUES
+        mode = f"실계좌 (국내 {VENUES['KR'].name} / 해외 {VENUES['US'].name})"
     elif C.have_broker_keys():
         args += ["--paper", "--live-data"]
         mode = "모의 — 토스 실시세 + 자체 장부"

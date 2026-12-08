@@ -296,6 +296,16 @@ def main(argv: list[str] | None = None) -> int:
                     return 0
                 time.sleep(C.CYCLE_SECONDS)   # 닫힌 장은 들여다볼 것이 없다
                 continue
+            if args.live and not was_open:
+                # 미체결로 남긴 지정가가 그 뒤에 체결됐거나 장 마감에 취소됐을 수 있다.
+                # 시작할 때 한 번만 맞추면 며칠 도는 동안 장부가 원장과 계속 벌어진다.
+                try:
+                    broker.sync()
+                except Exception as exc:
+                    journal.jot("incidents", {"kind": "sync_failed", "detail": str(exc)[:300]})
+                    print(f"[darklab] 장 시작 동기화 실패 — 사이클 건너뜀: {exc}")
+                    time.sleep(C.CYCLE_SECONDS)
+                    continue
             was_open = True
             started = time.time()
             try:

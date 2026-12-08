@@ -3,7 +3,8 @@
 PaperBroker   — 키 없이 도는 모의 계좌 (자체 장부)
 RoutedBroker  — 회계는 PaperBroker 그대로, 주문만 시장별 창구로 내려보낸다
 
-    국내 (6자리 코드) → KiwoomVenue  (KIWOOM_MODE=demo 면 모의투자, 돈 안 걸림)
+    국내 (6자리 코드) → KiwoomVenue  (키움 키가 있을 때. KIWOOM_MODE=demo 면 모의투자)
+                     → TossKRVenue  (키움 키가 없으면 토스로 — AI_TRADER_LIVE=1 필요)
     해외 (영문 티커)  → TossVenue    (모의투자 서버 없음 — AI_TRADER_LIVE=1 필요)
 
 한 포트폴리오가 두 시장을 같이 담으므로 창구는 종목마다 갈린다.
@@ -406,31 +407,87 @@ class TossVenue(Venue):
     """
     market = "US"
     name = "토스증권"
+    CURRENCY = "USD"
+    CAN_CONFIRM = True
 
     def __init__(self):
-        self._token = ""
-        self._token_exp = 0.0
         self._seq = C.TOSS_ACCOUNT
         self.session = requests.Session()
+        self.session.hooks["response"].append(self._on_response)
 
     @staticmethod
     def unavailable() -> str:
         return "" if C.have_broker_keys() else "TOSS_CLIENT_ID / TOSS_CLIENT_SECRET 없음"
 
+    # 토스는 클라이언트당 토큰 하나만 살려 둔다 — 새로 발급하면 앞의 것이 token-revoked 가 된다.
+    # 시세 피드·주문 창구·대시보드·봇이 각자 발급하면 서로의 토큰을 죽인다. 그래서 토큰은
+    # 인스턴스가 아니라 파일 하나에 두고, 발급은 잠금을 잡은 쪽만 한다.
+    @staticmethod
+    def _token_file():
+        return C.LAB / "toss_token.json"
+
+    @classmethod
+    def _cached_token(cls) -> str:
+        try:
+            saved = json.loads(cls._token_file().read_text(encoding="utf-8"))
+        except Exception:
+            return ""
+        if saved.get("client_id") != C.TOSS_CLIENT_ID:
+            return ""   # 키를 바꿨는데 옛 키의 토큰을 쓰면 엉뚱한 계좌가 열린다
+        if time.time() < float(saved.get("exp", 0)) - 60:
+            return str(saved.get("token") or "")
+        return ""
+
     def token(self) -> str:
-        if self._token and time.time() < self._token_exp - 60:
-            return self._token
-        r = self.session.post(
-            f"{C.TOSS_BASE}/oauth2/token",
-            data={"grant_type": "client_credentials",
-                  "client_id": C.TOSS_CLIENT_ID,
-                  "client_secret": C.TOSS_CLIENT_SECRET},
-            timeout=10)
-        r.raise_for_status()
-        body = r.json()
-        self._token = body["access_token"]
-        self._token_exp = time.time() + int(body.get("expires_in", 3600))
-        return self._token
+        tok = self._cached_token()
+        if tok:
+            return tok
+        path = self._token_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path.with_suffix(".lock"), "w") as lock:
+            try:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            except ImportError:   # Windows — 잠금 없이 간다
+                pass
+            tok = self._cached_token()   # 기다리는 동안 다른 프로세스가 발급했을 수 있다
+            if tok:
+                return tok
+            r = requests.post(
+                f"{C.TOSS_BASE}/oauth2/token",
+                data={"grant_type": "client_credentials",
+                      "client_id": C.TOSS_CLIENT_ID,
+                      "client_secret": C.TOSS_CLIENT_SECRET},
+                timeout=10)
+            r.raise_for_status()
+            body = r.json()
+            saved = {"client_id": C.TOSS_CLIENT_ID, "token": body["access_token"],
+                     "exp": time.time() + int(body.get("expires_in", 3600))}
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(saved), encoding="utf-8")
+            os.chmod(tmp, 0o600)   # 계좌를 열 수 있는 자격증명이다
+            os.replace(tmp, path)
+            return saved["token"]
+
+    @classmethod
+    def drop_token(cls, token: str) -> None:
+        """401 을 받은 토큰을 버린다. 다음 token() 이 새로 발급한다.
+
+        다른 프로세스가 이미 새 토큰을 써 뒀으면 그것은 지우지 않는다.
+        """
+        path = cls._token_file()
+        try:
+            if json.loads(path.read_text(encoding="utf-8")).get("token") == token:
+                path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    def _on_response(self, r, *args, **kwargs):
+        if r.status_code == 401:
+            auth = r.request.headers.get("Authorization", "")
+            if auth.startswith("Bearer "):
+                self.drop_token(auth[len("Bearer "):])
+        return r
 
     def accounts(self) -> list[dict]:
         """계좌 목록. 계좌·주문 API 가 요구하는 accountSeq 가 여기서 나온다."""
@@ -477,6 +534,13 @@ class TossVenue(Venue):
             qty = _num(row.get("quantity", row.get("qty")))
             if not sym or qty <= 0:
                 continue
+            # 토스 보유 응답은 국내·해외를 한 목록으로 준다. 시장별 창구가 둘 다 토스일 때
+            # 거르지 않으면 같은 종목이 두 번 장부에 들어간다.
+            try:
+                if C.market_of(sym) != self.market:
+                    continue
+            except ValueError:
+                continue
             out.append({"symbol": sym, "qty": round_qty(sym, qty),
                         "avg": _num(row.get("averagePurchasePrice",
                                             row.get("avgPrice", row.get("purchasePrice"))))})
@@ -485,7 +549,7 @@ class TossVenue(Venue):
     def cash(self) -> float:
         r = self.session.get(f"{C.TOSS_BASE}/api/v1/buying-power",
                              headers=self._headers(account=True),
-                             params={"currency": "USD"}, timeout=10)
+                             params={"currency": self.CURRENCY}, timeout=10)
         r.raise_for_status()
         body = r.json()
         node = body.get("result", body)
@@ -520,7 +584,10 @@ class TossVenue(Venue):
             timeout=10)
         if r.status_code >= 400:
             raise Rejected(f"toss {r.status_code}: {r.text[:200]}")
-        return r.json()
+        body = r.json()
+        node = body.get("result", body) if isinstance(body, dict) else {}
+        # 주문번호를 ord_no 로 올려 둔다 — 기록과 체결 확인이 이 이름으로 찾는다.
+        return {**body, "ord_no": str(node.get("orderId") or ""), "venue": self.name}
 
     def buy_amount(self, symbol: str, amount_usd: float) -> dict:
         """해외주식을 달러 금액으로 시장가 매수한다. 소액 실계좌 검증에도 같은 경로를 쓴다."""
@@ -547,6 +614,77 @@ class TossVenue(Venue):
         if r.status_code >= 400:
             raise Rejected(f"toss {r.status_code}: {r.text[:200]}")
         return r.json()
+
+    # 접수 응답은 체결이 아니다. 시장가는 대개 1 초 안에 찍히고, 지정가는 오래 걸릴 수 있다 —
+    # 여기서 오래 기다리지 않고 미체결로 남긴다. 나중에 체결된 것은 장 시작 때 sync() 가 맞춘다.
+    CONFIRM_TRIES, CONFIRM_WAIT = 3, 0.7
+    _DONE = {"FILLED", "CANCELED", "REJECTED", "REPLACED"}
+
+    def confirm(self, sent: dict, symbol: str, want_qty: float,
+                want_price: float) -> dict:
+        """주문번호로 실제 체결 수량·평균가를 읽는다. 모르면 UNKNOWN 이라고 말한다."""
+        order_id = str(sent.get("ord_no") or "").strip()
+        if not order_id:
+            return {"filled_qty": 0.0, "fill_price": want_price, "open_qty": want_qty,
+                    "state": "UNKNOWN", "detail": "주문번호가 안 왔다"}
+        last = None
+        for i in range(self.CONFIRM_TRIES):
+            try:
+                body = self.order_detail(order_id)
+                node = body.get("result", body)
+                ex = node.get("execution") or {}
+                status = str(node.get("status") or "")
+                filled = _num(ex.get("filledQuantity"))
+                total = _num(node.get("quantity")) or want_qty
+                open_qty = 0.0 if status in self._DONE else max(total - filled, 0.0)
+                px = ex.get("averageFilledPrice")
+                if filled > 0 and not px:
+                    # 체결가가 비면 체결수량도 못 믿는다 — 지어내지 않는다.
+                    return {"filled_qty": 0.0, "fill_price": want_price,
+                            "open_qty": total, "state": "UNKNOWN",
+                            "detail": f"체결 {filled} 인데 체결가가 없다 ({status})"}
+                if filled > 0 or status in self._DONE or i == self.CONFIRM_TRIES - 1:
+                    state = ("FILLED" if filled > 0 and open_qty == 0 else
+                             "PARTIALLY_FILLED" if filled > 0 else
+                             status if status in self._DONE else "ACCEPTED")
+                    return {"filled_qty": filled, "fill_price": _num(px) or want_price,
+                            "open_qty": open_qty, "state": state, "detail": status}
+            except Exception as exc:
+                last = f"{type(exc).__name__}: {str(exc)[:80]}"
+            if i < self.CONFIRM_TRIES - 1:
+                time.sleep(self.CONFIRM_WAIT)
+        # 주문번호는 받았는데 상세를 못 읽었다. 접수는 됐으니 미체결로 본다 — 재주문 금지.
+        return {"filled_qty": 0.0, "fill_price": want_price, "open_qty": want_qty,
+                "state": "UNKNOWN", "detail": last or "주문 상세를 못 읽었다"}
+
+
+class TossKRVenue(TossVenue):
+    """토스증권 OpenAPI — 국내주식 주문. 키움 키가 없을 때 국내 주문을 맡는다.
+
+    토스 키 하나로 국내·해외가 다 돌게 하려는 것이다. 모의투자 서버가 없으므로
+    해외와 같은 규칙이다: AI_TRADER_LIVE=1 이어야만 나간다.
+    """
+    market = "KR"
+    name = "토스증권(국내)"
+    CURRENCY = "KRW"
+
+    @staticmethod
+    def order_body(symbol: str, side: str, qty: float, price: float) -> dict:
+        """국내는 정수 수량 + 지정가. 가격은 원 단위 정수이고 호가단위에 맞아야 한다.
+
+        호가단위는 내림으로 맞춘다. KOSPI 표(50만 이상 1,000원)로 내린 값은 KOSDAQ
+        (100원) 에서도 유효한 호가다.
+        """
+        from .kiwoom import snap_price
+        q = int(qty)
+        if q <= 0 or q != qty:
+            raise Rejected(f"국내 주문 수량은 양의 정수여야 한다: {qty}")
+        px = snap_price(price)
+        if px <= 0:
+            raise Rejected(f"국내 주문 가격이 0 이하다: {price}")
+        return {"symbol": symbol, "side": side, "orderType": "LIMIT",
+                "price": str(px), "quantity": str(q),
+                "clientOrderId": uuid.uuid4().hex[:32]}
 
 
 class KiwoomVenue(Venue):
@@ -666,7 +804,8 @@ class KiwoomVenue(Venue):
             raise Rejected(f"kiwoom: {exc}") from None
 
 
-VENUES = {"KR": KiwoomVenue, "US": TossVenue}
+# 국내는 키움 키가 있으면 키움, 없으면 토스. 토스 키 하나만으로도 두 시장이 다 돈다.
+VENUES = {"KR": KiwoomVenue if C.have_kiwoom_keys() else TossKRVenue, "US": TossVenue}
 
 
 def _settle(broker, venue, sent, symbol, sleeve, side, want_qty, want_price) -> dict:
@@ -676,7 +815,7 @@ def _settle(broker, venue, sent, symbol, sleeve, side, want_qty, want_price) -> 
     호가에 닿지도 않았는데 보유가 늘고 현금이 빠지고 저널에 FILLED 가 찍혔다 —
     그 뒤의 주문가능금액·손절선·20% 상한·당일 손익이 전부 거짓 위에서 계산됐다.
 
-    확인을 지원하지 않는 창구(토스)는 예전처럼 요청대로 넣되 state='ASSUMED' 로
+    확인을 지원하지 않는 창구는 예전처럼 요청대로 넣되 state='ASSUMED' 로
     남긴다. 동작을 바꾸지 않으면서, 확인하지 않은 것을 확인했다고 적지는 않는다.
     """
     if venue is None:

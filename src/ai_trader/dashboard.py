@@ -53,8 +53,12 @@ def cached(key: str, ttl: float, build):
 
 def _feed():
     live = cached("live-feed", 3600, lambda: data.make_feed(paper=True, live_data=True))
-    from .history import StoredDailyFeed
-    closed = cached("closed-feed", 3600, lambda: StoredDailyFeed.build(C.UNIVERSE))
+    from .history import DATA, StoredDailyFeed
+    # 새로 올린 서버에는 아직 일봉이 없다. 그때 첫 화면 전체를 500 으로 두지 않고,
+    # 닫힌 시장도 실시세 피드의 마지막 값으로 보여준다.
+    closed = cached("closed-feed", 3600,
+                    lambda: StoredDailyFeed.build(C.UNIVERSE)
+                    if (DATA / "bars_1d.parquet").exists() else live)
     return cached("session-feed", 3600, lambda: data.SessionFeed(live, closed))
 
 
@@ -350,10 +354,12 @@ CURRENCY = {"KR": "원", "US": "$"}
 def account_state() -> dict:
     """대시보드에 표시할 증권사 계좌 — 조회만 한다. 주문은 이 경로로 나가지 않는다.
 
-    KIWOOM_MODE=demo 동안에는 키움 모의계좌만 표시한다. 사용자가 실계좌 화면을 명시적으로
-    요청하기 전에는 토스 실계좌를 대시보드에 섞지 않는다.
+    키움 모의 키가 있고 KIWOOM_MODE=demo 인 동안에는 키움 모의계좌만 표시한다. 그 밖에는
+    시장별 창구(VENUES)의 실계좌를 보여준다 — 토스 키만 넣었으면 토스 계좌가 보인다.
     """
-    mock = C.KIWOOM_MODE == "demo"
+    # 키움 모의 키가 있어야 모의 화면이다. 토스 키만 넣은 사람에게 빈 키움 칸만 보이면
+    # 내 계좌를 볼 방법이 없다 — engine._argv 가 모의로 뜨는 조건과 같게 맞춘다.
+    mock = C.KIWOOM_MODE == "demo" and C.have_kiwoom_keys()
     venues = {"KR": bk.KiwoomVenue} if mock else bk.VENUES
     out = {"markets": {}, "mode": "mock" if mock else "live",
            "generated_at": time.strftime("%Y-%m-%d %H:%M:%S")}
