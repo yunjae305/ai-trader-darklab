@@ -97,6 +97,44 @@ def trading_day_from(body) -> bool | None:
     return None
 
 
+TOSS_SESSIONS = ("dayMarket", "preMarket", "regularMarket", "afterMarket")
+
+
+def calendar_sessions(body) -> list[tuple[datetime, datetime]] | None:
+    """토스 장 운영 응답에서 주문이 되는 세션 구간을 전부 뽑는다. 모르는 형태면 None.
+
+    국장은 today.integrated.{pre,regular,after}Market (KRX+NXT 통합 08:00~20:00),
+    미장은 today.{day,pre,regular,after}Market (데이마켓 포함). 휴장일은 null 이다.
+    미장 정규장·애프터는 자정을 넘어 '전 영업일'에 속하므로 전일·당일·익일을 다 본다.
+    시각이 응답에 있으므로 서머타임·휴장일·조기폐장을 코드가 외울 필요가 없다.
+    """
+    node = body.get("result", body) if isinstance(body, dict) else None
+    if not isinstance(node, dict) or "today" not in node:
+        return None
+    spans, known = [], False
+    for key in ("previousBusinessDay", "today", "nextBusinessDay"):
+        day = node.get(key)
+        if not isinstance(day, dict):
+            continue
+        if "integrated" in day:
+            known, day = True, day["integrated"]
+            if not isinstance(day, dict):
+                continue                      # 국장 휴장
+        for name in TOSS_SESSIONS:
+            if name not in day:
+                continue
+            known = True
+            sess = day[name]
+            if not isinstance(sess, dict):
+                continue                      # 그 세션은 오늘 없다
+            try:
+                spans.append((datetime.fromisoformat(sess["startTime"]),
+                              datetime.fromisoformat(sess["endTime"])))
+            except (KeyError, TypeError, ValueError):
+                return None                   # 시각을 못 읽으면 추측하지 않는다
+    return spans if known else None
+
+
 def describe(closes: list[float], volumes: list[float]) -> dict:
     """서술 통계. 판단이 아니라 관측 — 임계값도 없고 매수/매도 결론도 없다."""
     if len(closes) < 2:
@@ -207,27 +245,32 @@ class TossFeed:
         r.raise_for_status()
 
     def is_open(self, market: str | None = None) -> bool:
-        """휴장일은 토스 달력이, 시장별 세션 시간은 현지 시계가 판단한다."""
+        """토스가 주문을 받는 세션이면 열림. 정규장만이 아니라 시간외 세션 전부다.
+
+        국장 08:00~20:00(KRX+NXT), 미장 데이·프리·정규·애프터를 합치면 평일은 거의
+        하루 종일 어느 한쪽이 열려 있다. 세션 시각은 토스 장 운영 달력이 정한다.
+        달력을 못 읽으면 정규장 시각과 요일로 물러난다 — 이때는 공휴일을 못 거른다.
+        """
         if market is None:
             markets = {C.market_of(s) for s in C.UNIVERSE}
             return any(self.is_open(m) for m in markets)
         if market not in C.MARKETS:
             return False
+        cached = self._cal.get(market)
+        if cached and time.time() - cached[0] < (3600 if cached[1] is not None else 300):
+            spans = cached[1]
+        else:
+            try:
+                spans = calendar_sessions(self._get(f"/api/v1/market-calendar/{market}"))
+            except Exception:
+                spans = None
+            self._cal[market] = (time.time(), spans)
+        if spans is not None:
+            now = datetime.now(KST)
+            return any(start <= now < end for start, end in spans)
         now = datetime.now(KST if market == "KR" else ET)
         in_session = session_now(now) if market == "KR" else us_session_now(now)
-        if not in_session:
-            return False
-        cached = self._cal.get(market)
-        if cached and time.time() - cached[0] < 3600:
-            return cached[1]
-        try:
-            trading = trading_day_from(self._get(f"/api/v1/market-calendar/{market}"))
-        except Exception:
-            trading = None
-        if trading is None:
-            trading = now.weekday() < 5  # 달력을 못 읽었다 — 공휴일은 못 거른다
-        self._cal[market] = (time.time(), trading)
-        return trading
+        return in_session and now.weekday() < 5
 
     def is_open_for(self, symbol: str) -> bool:
         return self.is_open(C.market_of(symbol))

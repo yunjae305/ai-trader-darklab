@@ -137,12 +137,15 @@ python3 -m ai_trader.walkforward --train-years 3 --blind-years 1 --live-years 1
 기본 유니버스는 국내 20종목이다. `AI_TRADER_UNIVERSE` 에 영문 티커를 섞으면 해외도 같이 본다
 (예: `AI_TRADER_UNIVERSE=005930,000660,AAPL,NVDA`). 무엇을 살지는 여전히 brain 이 정한다.
 
-**주말에는 안 돈다.** 실시세를 쓰는 순간 장 운영 시간을 따른다. 매 사이클 앞에서
-`GET /api/v1/market-calendar/KR` 로 개장일인지 확인하고, KRX 정규장(09:00~15:30 KST)
-밖이면 사이클을 건너뛰고 `research/incidents.jsonl` 에 `market_closed` 를 남긴다.
+**토스가 주문을 받는 동안은 계속 돈다 — 시간외 세션 포함.** 실시세를 쓰는 순간 장 운영 시간을
+따른다. `GET /api/v1/market-calendar/{KR,US}` 가 주는 세션 시각을 그대로 쓴다 — 국장은
+KRX+NXT 통합 08:00~20:00, 미장은 데이마켓·프리·정규·애프터. 합치면 평일은 07:00~08:00 한 시간과
+주말만 쉰다. 서머타임·휴장일·조기폐장도 달력이 알려준다. 사이클은 그 순간 열린 시장의 종목만
+판단하고, 둘 다 닫히면 건너뛰며 `research/incidents.jsonl` 에 `market_closed` 를 남긴다.
 장 마감 중의 가격은 전일 종가라서, 그걸 판단에 먹이면 있지도 않은 매매를 만들어낸다.
 
-달력 API 를 못 읽으면 요일로 대체하고 그 사실을 기록한다 — 이때는 **공휴일을 못 거른다**.
+달력 API 를 못 읽으면 정규장 시각과 요일로 물러난다 — 이때는 **공휴일을 못 거른다**.
+(키움 시세 경로는 여전히 `AI_TRADER_KR_SESSIONS` 의 KRX 세션만 쓴다.)
 합성 시장(`--paper` 단독)에는 주말이 없다. 언제든 돈다.
 
 ## 지표와 퀀트 점수 — 측정이지 판단이 아니다

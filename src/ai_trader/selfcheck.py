@@ -1293,6 +1293,57 @@ def watch_ignores_holdings_in_a_closed_market():
         def is_open_for(self, s): return C.market_of(s) == "US"
     assert _loop.watch(B(), F(), 4) == "", "닫힌 시장 보유의 어제 종가로 익절을 걸었다"
 
+
+def market_is_open_whenever_toss_takes_orders():
+    """정규장만이 아니라 토스가 주문을 받는 시간외 세션 전부에서 돈다. 시각은 토스 달력이 정한다."""
+    from datetime import datetime as _dt
+    def day(date, nxt):
+        s = lambda a, b: {"startTime": f"{date}T{a}:00+09:00", "endTime": f"{b}:00+09:00"}
+        return {"date": date, "integrated": {
+            "preMarket": s("08:00", f"{date}T09:00"), "regularMarket": s("09:00", f"{date}T15:30"),
+            "afterMarket": s("15:30", f"{date}T20:00")}}, {"date": date,
+            "dayMarket": s("09:00", f"{date}T16:50"), "preMarket": s("17:00", f"{date}T22:30"),
+            "regularMarket": s("22:30", f"{nxt}T05:00"), "afterMarket": {
+                "startTime": f"{nxt}T05:00:00+09:00", "endTime": f"{nxt}T07:00:00+09:00"}}
+    kr24, us24 = day("2026-03-24", "2026-03-25")
+    kr25, us25 = day("2026-03-25", "2026-03-26")
+    kr26, us26 = day("2026-03-26", "2026-03-27")
+    cal = {"KR": {"result": {"previousBusinessDay": kr24, "today": kr25, "nextBusinessDay": kr26}},
+           "US": {"result": {"previousBusinessDay": us24, "today": us25, "nextBusinessDay": us26}}}
+
+    assert len(data.calendar_sessions(cal["KR"])) == 9 and len(data.calendar_sessions(cal["US"])) == 12
+    assert data.calendar_sessions({"result": {"today": {"foo": 1}}}) is None, "모르는 형태를 추측했다"
+    assert data.calendar_sessions({"isOpen": True}) is None
+
+    class Feed(data.TossFeed):
+        def _get(self, path, **params): return cal[path.rsplit("/", 1)[-1]]
+    saved_dt, saved_uni = data.datetime, C.UNIVERSE
+    C.UNIVERSE = ["005930", "AAPL"]
+    try:
+        for when, kr, us in (("2026-03-25T07:30", False, False),   # 둘 다 쉬는 유일한 한 시간
+                             ("2026-03-25T08:10", True, False),    # 국장 NXT 프리마켓
+                             ("2026-03-25T12:00", True, True),     # 국장 정규 + 미장 데이마켓
+                             ("2026-03-25T16:55", True, False),    # 국장 애프터, 미장 데이·프리 사이
+                             ("2026-03-25T18:00", True, True),     # 국장 애프터 + 미장 프리
+                             ("2026-03-25T23:00", False, True),    # 미장 정규
+                             ("2026-03-26T03:00", False, True),    # 자정 넘은 미장 정규
+                             ("2026-03-26T06:00", False, True)):   # 미장 애프터
+            t = _dt.fromisoformat(when + ":00+09:00")
+            class Frozen(_dt):
+                @classmethod
+                def now(cls, tz=None): return t.astimezone(tz) if tz else t
+            data.datetime = Frozen
+            f = Feed()
+            assert (f.is_open("KR"), f.is_open("US")) == (kr, us), f"{when}: {(f.is_open('KR'), f.is_open('US'))}"
+            assert f.is_open() == (kr or us), when
+            assert f.is_open_for("005930") == kr and f.is_open_for("AAPL") == us, when
+        # 국장 휴장일: integrated 가 null 이면 낮에도 닫혀 있다 (공휴일을 거른다)
+        cal["KR"]["result"]["today"] = {"date": "2026-03-25", "integrated": None}
+        t = _dt.fromisoformat("2026-03-25T10:00:00+09:00")
+        assert Feed().is_open("KR") is False, "휴장일에 국장이 열렸다"
+    finally:
+        data.datetime, C.UNIVERSE = saved_dt, saved_uni
+
 CHECKS = [
     ("6:4 슬리브 현금은 섞이지 않는다", sleeves_are_separate),
     ("한 종목 20% 상한이 지켜진다", position_cap_holds),
@@ -1344,6 +1395,7 @@ CHECKS = [
     ("토스 체결은 원장에서 읽는다", toss_fills_are_read_from_the_ledger),
     ("토스로 국장·미장 매수·매도가 끝까지 간다", toss_buys_and_sells_both_markets),
     ("감시가 닫힌 시장 보유를 안 잰다", watch_ignores_holdings_in_a_closed_market),
+    ("토스가 주문을 받는 시간외 세션에도 돈다", market_is_open_whenever_toss_takes_orders),
 ]
 
 
