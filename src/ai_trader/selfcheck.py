@@ -2120,12 +2120,58 @@ def intraday_orb_114800_guardrails():
         assert d_again["action"] == "HOLD", f"하루 1회 제한이 깨졌다: {d_again}"
 
 
+def six_dept_risk_and_screening_gates():
+    """05 리스크관리부(조건부 반대 검토) · 토스 매수유의종목 차단 · 01 동적 스크리닝 검증."""
+    import json
+    # 1) BUY가 없으면 risk_review 는 LLM을 호출하지 않고 그대로 통과시킨다
+    sells_only = [{"symbol": "005930", "action": "SELL", "sleeve": "STABLE", "quantity": 5}]
+    ap, vt = brain.risk_review(sells_only, {"positions": []}, [])
+    assert ap == sells_only and vt == [], (ap, vt)
+
+    # 2) BUY가 있을 때 Risk Officer가 approve=False를 내면 해당 종목만 보류하고 나머지는 통과한다
+    old_local, old_backend = brain.local_complete, C.brain_backend
+    try:
+        C.brain_backend = lambda: "cli"
+        brain.local_complete = lambda sys_p, usr_p, schema=None, claude_model=None: (
+            json.dumps({"reviews": [
+                {"symbol": "011200", "approve": False, "severity": "high", "objection": "20일선 +12% 과이격 추격 위험"},
+                {"symbol": "003490", "approve": True, "severity": "low", "objection": "거래량 확인 필요"},
+            ]}), {}, "mock-risk(cli)")
+        orders = [
+            {"symbol": "011200", "action": "BUY", "sleeve": "STABLE", "quantity": 5, "reason": "돌파"},
+            {"symbol": "003490", "action": "BUY", "sleeve": "STABLE", "quantity": 5, "reason": "눌림"},
+            {"symbol": "005930", "action": "SELL", "sleeve": "STABLE", "quantity": 3, "reason": "정리"},
+        ]
+        ap, vt = brain.risk_review(orders, {"positions": [], "market_regime": {"label": "range/normal"}}, [])
+        assert [o["symbol"] for o in ap] == ["003490", "005930"], ap
+        assert [o["symbol"] for o in vt] == ["011200"] and "과이격" in vt[0]["risk_objection"], vt
+    finally:
+        brain.local_complete, C.brain_backend = old_local, old_backend
+
+    # 3) 01 스크리닝부는 1만~10만원 적정단가 + 매수유의 없는 종목만 동적 편입한다
+    class FakeRankFeed:
+        def rankings(self, **kw):
+            return [
+                {"rank": 1, "symbol": "000660", "price": 1_200_000},  # 초고단가 제외
+                {"rank": 2, "symbol": "099999", "price": 35_000},     # 매수유의 경고 제외
+                {"rank": 3, "symbol": "088888", "price": 42_000},     # 통과
+            ]
+        def stock_warnings(self, sym):
+            return [{"type": "INVESTMENT_WARNING"}] if sym == "099999" else []
+    screened = data.screen_candidates(FakeRankFeed(), ["003490"], limit=5)
+    assert screened == ["003490", "088888"], f"스크리닝 필터 오류: {screened}"
+
+    # 4) Codex 기본 모델/effort 설정 확인
+    assert C.CODEX_MODEL == "gpt-6.2-sol" and C.CODEX_EFFORT == "high", (C.CODEX_MODEL, C.CODEX_EFFORT)
+
+
 CHECKS += [
     ("+10% 에서 30% 를 한 번만 자동 익절하고 손절은 남는다", take_profit_sells_part_once_at_plus_ten),
     ("감시는 부분 익절 뒤 반복 깨움 없이 손절·마감만 잡는다", watch_wakes_on_events_not_on_the_clock),
     ("V1 안정화: 5일 손절 쿨다운과 시장폭 35% 브레이크가 작동한다", stability_v1_cooldown_and_breadth_brake),
     ("적대적 감사 회귀: 킬스위치·LLM게이트·미체결·인젝션·HTML이스케이프", adversarial_audit_regressions),
     ("114800 ORB 단타: 20일선·돌파·손절·익절·15:15청산·이중잠금", intraday_orb_114800_guardrails),
+    ("05 리스크반대검토 · 매수유의차단 · 01 동적스크리닝 · gpt-6.2-sol", six_dept_risk_and_screening_gates),
 ]
 
 

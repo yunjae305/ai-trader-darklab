@@ -346,6 +346,56 @@ class TossFeed:
     def price(self, symbol: str) -> float:
         return self.prices([symbol]).get(symbol, 0.0)
 
+    def stock_warnings(self, symbol: str) -> list[dict]:
+        """토스 매수유의사항(정리매매·단기과열·투자경고·투자위험·VI). 5분 캐시."""
+        cache = getattr(self, "_warnings", None)
+        if cache is None:
+            cache = {}
+            self._warnings = cache
+        hit = cache.get(symbol)
+        if hit and time.time() - hit[0] < 300:
+            return list(hit[1])
+        try:
+            body = self._get(f"/api/v1/stocks/{symbol}/warnings")
+            rows = body.get("result") if isinstance(body, dict) else []
+            rows = rows if isinstance(rows, list) else []
+        except Exception:
+            return []
+        cache[symbol] = (time.time(), rows)
+        return list(rows)
+
+    def rankings(self, market: str = "KR", kind: str = "MARKET_TRADING_AMOUNT",
+                 duration: str = "1d", limit: int = 20) -> list[dict]:
+        """토스 랭킹 조회(거래대금·거래량·등락률). 01 스크리닝부 동적 후보 발굴용."""
+        cache = getattr(self, "_rankings", None)
+        if cache is None:
+            cache = {}
+            self._rankings = cache
+        key = (market, kind, duration, limit)
+        hit = cache.get(key)
+        if hit and time.time() - hit[0] < 300:
+            return list(hit[1])
+        body = self._get("/api/v1/rankings", marketCountry=market, type=kind,
+                         duration=duration, limit=limit)
+        node = body.get("result", body) if isinstance(body, dict) else {}
+        rows = node.get("rankings") or []
+        out = []
+        for r in rows:
+            sym = str(r.get("symbol") or "").strip()
+            pnode = r.get("price") or {}
+            px = float(pnode.get("lastPrice") or 0)
+            if not sym or px <= 0:
+                continue
+            out.append({
+                "rank": int(r.get("rank") or 0),
+                "symbol": sym,
+                "price": px,
+                "change_pct": round(float(pnode.get("changeRate") or 0) * 100, 2),
+                "trading_amount": float(r.get("tradingAmount") or 0),
+            })
+        cache[key] = (time.time(), out)
+        return list(out)
+
     def advance(self) -> bool:
         return False
 
@@ -521,6 +571,37 @@ def feed_open_for(feed, symbol: str) -> bool:
     if method:
         return bool(method(symbol))
     return bool(feed.is_open())
+
+
+def screen_candidates(feed, base_universe: list[str], *, limit: int = 0,
+                      min_price: float = 10_000.0, max_price: float = 100_000.0) -> list[str]:
+    """01 스크리닝부: 토스 거래대금 상위 중 소액 적정단가 + 매수유의 없는 국내 종목을 동적 편입한다."""
+    if limit <= 0 or not hasattr(feed, "rankings"):
+        return list(base_universe)
+    out = list(base_universe)
+    seen = set(out)
+    try:
+        ranked = feed.rankings(market="KR", kind="MARKET_TRADING_AMOUNT", duration="1d", limit=30)
+    except Exception:
+        return out
+    added = 0
+    for r in ranked:
+        sym, px = r["symbol"], float(r.get("price") or 0)
+        if sym in seen or not (min_price <= px <= max_price):
+            continue
+        try:
+            if C.market_of(sym) != "KR":
+                continue
+        except ValueError:
+            continue
+        if hasattr(feed, "stock_warnings") and feed.stock_warnings(sym):
+            continue
+        out.append(sym)
+        seen.add(sym)
+        added += 1
+        if added >= limit:
+            break
+    return out
 
 
 @dataclass

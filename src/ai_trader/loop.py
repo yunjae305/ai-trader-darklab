@@ -193,12 +193,15 @@ def watch(broker, feed, seconds: int) -> str:
 
 
 def cycle(broker, feed, mlf=None, step: int | None = None, with_news: bool = True) -> dict:
-    """한 사이클: 관측 → 판단 → 집행 → 기록. 어떤 단계가 죽어도 랩은 다음 사이클로 간다."""
-    buyable = [s for s in C.UNIVERSE if data.feed_open_for(feed, s)]
+    """한 사이클: 관측 → 판단 → 리스크 반대검토 → 집행 → 기록. 어떤 단계가 죽어도 랩은 다음 사이클로 간다."""
+    base_buyable = [s for s in C.UNIVERSE if data.feed_open_for(feed, s)]
+    # 01 스크리닝부(선택): AI_TRADER_DYNAMIC_SCREEN > 0 이면 토스 거래대금 상위 적정단가 종목을 동적 편입한다.
+    buyable = (data.screen_candidates(feed, base_buyable, limit=C.DYNAMIC_SCREEN_LIMIT)
+               if C.DYNAMIC_SCREEN_LIMIT > 0 and base_buyable else base_buyable)
     # 유니버스 밖 보유(실계좌 동기화로 들어온 종목)도 값을 매긴다 — 안 그러면 손절·킬스위치가
     # 그 손실을 못 보고, brain 도 팔 수 없다. 사는 것은 여전히 유니버스 안에서만이다.
     active = buyable + [s for s in broker.positions
-                        if s not in C.UNIVERSE and data.feed_open_for(feed, s)]
+                        if s not in buyable and data.feed_open_for(feed, s)]
     prices = feed.prices(active)
     prices = {s: v for s, v in prices.items() if v > 0}   # 0 은 '모름'이다 — 평가액 0 으로 치면 가짜 손실이 된다
     broker.roll_day(prices)
@@ -234,6 +237,26 @@ def cycle(broker, feed, mlf=None, step: int | None = None, with_news: bool = Tru
                             universe=buyable, observations=observations,
                             regime_mode=verdict.get("regime_mode"))
 
+    # 05 리스크관리부(Devil's Advocate): LLM이 실제 BUY를 제안했을 때만 반대 논리 패스로 검증한다.
+    if orders and brain.is_ai(verdict.get("brain")):
+        orders, risk_vetoed = brain.risk_review(orders, snapshot, observations)
+        for v in risk_vetoed:
+            vrec = {
+                "symbol": v["symbol"], "action": "BUY", "sleeve": v["sleeve"],
+                "quantity": v["quantity"], "confidence": v.get("confidence"),
+                "reason": v.get("reason", "")[:400],
+                "price": round(prices.get(v["symbol"], 0), 2 if C.market_of(v["symbol"]) == "US" else 1),
+                "brain": verdict.get("brain"), "mode": broker.mode,
+                "market_regime": market.get("label"),
+                "status": "REJECTED",
+                "reason_rejected": f"[05 리스크관리부 보류·{v.get('risk_severity','high')}] {v.get('risk_objection','')}",
+            }
+            results.append(journal.jot("decisions", vrec))
+            journal.jot("incidents", {
+                "kind": "risk_veto", "symbol": v["symbol"],
+                "detail": vrec["reason_rejected"][:200],
+            })
+
     # LLM 판단에 1~3분이 걸리므로 실제 주문 직전에 최신 시세를 다시 조회해 묵은 지정가 체결 사고를 막는다.
     if orders:
         try:
@@ -253,6 +276,18 @@ def cycle(broker, feed, mlf=None, step: int | None = None, with_news: bool = Tru
                "market_regime": market.get("label")}
         if sym in judged:
             rec["news_judgment"] = judged[sym]
+        # 토스 매수유의종목 게이트: 정리매매·단기과열·투자경고·투자위험·VI 종목은 신규 매수 자동 차단.
+        if (d["action"] == "BUY" and C.STOCK_WARNING_GATE
+                and C.market_of(sym) == "KR" and hasattr(feed, "stock_warnings")):
+            warns = feed.stock_warnings(sym)
+            if warns:
+                labels = ", ".join(str(w.get("type") or w.get("code") or w.get("name") or w)
+                                   if isinstance(w, dict) else str(w) for w in warns[:3])
+                rec.update(status="REJECTED", reason_rejected=f"토스 매수유의종목 차단: {labels}")
+                results.append(journal.jot("decisions", rec))
+                journal.jot("incidents", {"kind": "warning_veto", "symbol": sym,
+                                          "detail": rec["reason_rejected"][:200]})
+                continue
         try:
             fill = (broker.buy(sym, d["sleeve"], d["quantity"], price) if d["action"] == "BUY"
                     else broker.sell(sym, d["quantity"], price))

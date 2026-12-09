@@ -127,12 +127,23 @@ RESEARCH_MODEL = os.getenv("AI_TRADER_RESEARCH_MODEL", "claude-opus-5-5")
 # API 백엔드의 생각 깊이. 낮추면 싸지만 판단 품질이 같이 떨어질 수 있다 — 바꾸면 페이퍼 기록으로 비교해라.
 BRAIN_EFFORT = os.getenv("AI_TRADER_EFFORT", "high")
 
-# --- 판단 백엔드: auto(기본) | api | cli | codex | off ---
+# --- 판단 백엔드: auto(기본) | api | cli | codex | openai | off ---
 # auto는 API → Claude CLI → Codex CLI 순서다. 로컬 CLI는 로그인된 구독 한도를 쓴다.
 BRAIN_BACKEND = os.getenv("AI_TRADER_BRAIN", "auto")
 BRAIN_CLI = os.getenv("AI_TRADER_CLAUDE_CLI", "claude")
 CODEX_CLI = os.getenv("AI_TRADER_CODEX_CLI", "codex")
-CODEX_MODEL = os.getenv("AI_TRADER_CODEX_MODEL", "")  # 비우면 ~/.codex/config.toml 설정 사용
+CODEX_MODEL = os.getenv("AI_TRADER_CODEX_MODEL", "gpt-6.2-sol")
+CODEX_EFFORT = os.getenv("AI_TRADER_CODEX_EFFORT", "high")
+OPENAI_BRAIN_MODEL = os.getenv("AI_TRADER_OPENAI_MODEL", "gpt-6.2-sol")
+OPENAI_BRAIN_EFFORT = os.getenv("AI_TRADER_OPENAI_EFFORT", "high")
+# 오라클 서버 등 CLI 없는 환경에서 OPENAI_API_KEY 로 직접 매매 판단할 때만 1로 켠다(종량제 과금).
+OPENAI_BRAIN_ENABLED = os.getenv("AI_TRADER_OPENAI_BRAIN", "0") == "1"
+# 05 리스크관리부(조건부 반대 검토): LLM이 BUY 주문을 낼 때만 별도 반박 패스로 검증한다.
+RISK_REVIEW = os.getenv("AI_TRADER_RISK_REVIEW", "1") == "1"
+# 토스 매수유의종목(정리매매·투자경고·투자위험·단기과열·VI) 자동 매수 차단 게이트.
+STOCK_WARNING_GATE = os.getenv("AI_TRADER_WARNING_GATE", "1") == "1"
+# 01 스크리닝부: 토스 거래대금 상위 적정단가 종목을 동적 편입할 최대 개수(0=고정 유니버스 유지).
+DYNAMIC_SCREEN_LIMIT = int(os.getenv("AI_TRADER_DYNAMIC_SCREEN", "0"))
 BRAIN_CLI_TIMEOUT = int(os.getenv("AI_TRADER_BRAIN_TIMEOUT", "240"))
 # Claude 한도에 걸린 뒤 다시 찔러보기까지 기다리는 시간. 한도는 몇 시간이면 풀리는데
 # 루프는 며칠씩 돈다 — 영원히 Codex 에 남지 않게 한다.
@@ -200,25 +211,29 @@ def have_brain_key() -> bool:
 
 
 def brain_backend() -> str:
-    """우선 시도할 판단 경로: 'api' | 'cli' | 'codex' | 'none'.
+    """우선 시도할 판단 경로: 'api' | 'cli' | 'codex' | 'openai' | 'none'.
 
-    auto는 API 키, Claude CLI, Codex CLI 순서다. Claude CLI가 한도 초과로 실패하면
-    실행 시점에 Codex CLI로 한 번 더 시도한다.
+    auto는 API 키, Claude CLI, Codex CLI, (선택) OpenAI Responses API 순서다.
+    Claude CLI가 한도 초과로 실패하면 실행 시점에 Codex CLI로 이어간다.
     """
     want = BRAIN_BACKEND.lower()
     if want == "off":
         return "none"
-    if want in ("api", "cli", "codex"):
+    if want in ("api", "cli", "codex", "openai"):
         if want == "api":
             return "api" if ANTHROPIC_API_KEY else "none"
         if want == "cli":
             return "cli" if shutil.which(BRAIN_CLI) else "none"
-        return "codex" if shutil.which(CODEX_CLI) else "none"
+        if want == "codex":
+            return "codex" if shutil.which(CODEX_CLI) else "none"
+        return "openai" if OPENAI_API_KEY else "none"
     if ANTHROPIC_API_KEY:
         return "api"
     if shutil.which(BRAIN_CLI):
         return "cli"
-    return "codex" if shutil.which(CODEX_CLI) else "none"
+    if shutil.which(CODEX_CLI):
+        return "codex"
+    return "openai" if (OPENAI_BRAIN_ENABLED and OPENAI_API_KEY) else "none"
 
 
 def brain_name() -> str:
@@ -228,8 +243,9 @@ def brain_name() -> str:
     codex 로 돌린 실험이 기록에는 claude 로 남았다. 실험 비교가 거짓이 된다.
     """
     return {"api": BRAIN_MODEL,
-            "cli": f"{BRAIN_MODEL}(cli→codex)",
+            "cli": f"{BRAIN_MODEL}(cli→{CODEX_MODEL or 'codex'})",
             "codex": f"{CODEX_MODEL or 'codex'}(cli)",
+            "openai": f"{OPENAI_BRAIN_MODEL}(openai:{OPENAI_BRAIN_EFFORT})",
             }.get(brain_backend(), "quant-fallback(LLM 없음)")
 
 
