@@ -21,6 +21,8 @@ from email.utils import parsedate_to_datetime
 
 import requests
 
+from . import config as C
+
 UA = {"User-Agent": "Mozilla/5.0"}
 
 # 증권·경제 전용 피드만 쓴다. 종합 피드는 야구·골프 기사가 섞여 들어와
@@ -121,9 +123,15 @@ def for_symbol(symbol: str, name: str | None = None, limit: int = 4, ttl: int = 
     hit = _CACHE.get(key)
     if hit and time.time() - hit[0] < ttl:
         return hit[1]
-    q = urllib.parse.quote(f"{name or symbol} 주가")
+    # 미장 종목은 영어 기사가 압도적으로 많다 — 한국어로 찾으면 번역 기사 몇 개만 남는다.
+    try:
+        us = C.market_of(symbol) == "US"
+    except ValueError:
+        us = False                      # 표기를 모르면 예전처럼 한국어로 찾는다
+    q = urllib.parse.quote(f"{name or symbol} {'stock' if us else '주가'}")
+    locale = "hl=en-US&gl=US&ceid=US:en" if us else "hl=ko&gl=KR&ceid=KR:ko"
     spec = {"source": "구글뉴스", "category": "종목",
-            "url": f"https://news.google.com/rss/search?q={q}&hl=ko&gl=KR&ceid=KR:ko"}
+            "url": f"https://news.google.com/rss/search?q={q}&{locale}"}
     items = fetch_feed(spec, limit)
     if items and items[0].get("unavailable"):
         items = [{"title": f"[news unavailable: {items[0]['unavailable']}]", "published": "",

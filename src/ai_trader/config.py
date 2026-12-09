@@ -32,8 +32,13 @@ def _load_env(path: Path | None = None) -> bool:
             continue
         key, value = line.split("=", 1)
         key = key.strip()
+        raw_val = value.strip()
+        if raw_val and raw_val[0] in ("'", '"') and len(raw_val) >= 2 and raw_val[-1] == raw_val[0]:
+            cleaned = raw_val[1:-1]
+        else:
+            cleaned = re.split(r"\s+#", raw_val, maxsplit=1)[0].strip().strip('"').strip("'")
         if key not in os.environ:   # 셸에서 준 값이 파일보다 우선이다
-            os.environ[key] = value.strip().strip('"').strip("'")
+            os.environ[key] = cleaned
             ENV_FILE_KEYS.add(key)
     return True
 
@@ -43,13 +48,13 @@ ENV_LOADED = _load_env()
 RESEARCH = ROOT / "research"
 LAB = ROOT / "lab"
 POLICY = LAB / "policy.md"
-STATE = LAB / "paper_state.json"
+STATE = Path(os.getenv("AI_TRADER_STATE", str(LAB / "paper_state.json")))
 MOCK_STATE = LAB / "mock_state.json"
+# 실계좌 투입 상한(원). 0이면 제한 없음. 3만원 소액 테스트 시 계좌 잔고와 무관하게 투입액을 캡한다.
+MAX_BUDGET_KRW = float(os.getenv("AI_TRADER_MAX_BUDGET_KRW", "0"))
 
 # --- 자본 배분: 안정 6 : 공격 4 (사람이 정한 유일한 배분 제약) ---
 SLEEVES: dict[str, float] = {"STABLE": 0.60, "AGGRESSIVE": 0.40}
-# 총 모의자본에서 시장별로 실제 투입할 수 있는 상한. 현금은 공통 원화 장부에 남는다.
-MARKET_WEIGHTS: dict[str, float] = {"KR": 0.50, "US": 0.50}
 USD_KRW = float(os.getenv("AI_TRADER_USD_KRW", "1400"))
 
 START_CASH = float(os.getenv("AI_TRADER_START_CASH", "10_000_000".replace("_", "")))
@@ -60,23 +65,36 @@ DAILY_LOSS_KILL_PCT = float(os.getenv("AI_TRADER_DAILY_LOSS_KILL", "0.07"))  # �
 MAX_ORDERS_PER_CYCLE = int(os.getenv("AI_TRADER_MAX_ORDERS", "8"))
 # 종목당 손절. 평가손실이 이 선을 넘으면 brain 에게 묻지 않고 전량 판다.
 # 사람이 정한 경계다 — AI 는 이 값을 못 바꾸고, 이 선을 넘겨 버티는 선택도 못 한다.
-STOP_LOSS_PCT = float(os.getenv("AI_TRADER_STOP_LOSS", "-15.0"))
+STOP_LOSS_PCT = -abs(float(os.getenv("AI_TRADER_STOP_LOSS", "-7.0")))
+# 부분 익절. 평가익이 이 선에 처음 닿으면 보유의 이 비율을 brain 에게 묻지 않고 한 번 판다.
+# 나머지를 언제 팔지는 brain 이 정한다. 사람이 정한 경계다.
+TAKE_PROFIT_PCT = float(os.getenv("AI_TRADER_TAKE_PROFIT", "15.0"))
+TAKE_PROFIT_FRACTION = float(os.getenv("AI_TRADER_TAKE_PROFIT_FRACTION", "0.30"))
 # 이겨야 하는 대상. 성과는 이 지수 대비 초과수익으로 잰다.
 BENCHMARK = os.getenv("AI_TRADER_BENCHMARK", "^GSPC")  # S&P500
 
 # --- LLM 키가 없을 때의 판단 임계값 (quant-fallback 전용) ---
 # 이 랩의 전제는 '사람이 전략을 안 쓴다'이고 이 세 값은 그 예외다. ANTHROPIC_API_KEY 가
 # 있으면 아예 쓰이지 않는다. 원본(invest/quant.py)의 매수선 65를 그대로 가져왔다.
-QUANT_BUY_ABOVE = float(os.getenv("AI_TRADER_QUANT_BUY", "65"))
-QUANT_SELL_BELOW = float(os.getenv("AI_TRADER_QUANT_SELL", "40"))
+QUANT_BUY_ABOVE = float(os.getenv("AI_TRADER_QUANT_BUY", "60"))
+QUANT_SELL_BELOW = float(os.getenv("AI_TRADER_QUANT_SELL", "30"))
 QUANT_AGGRESSIVE_VOL = float(os.getenv("AI_TRADER_QUANT_AGGRESSIVE_VOL", "2.5"))  # 일변동성 %
+# 60일선(중기 추세) 아래 종목은 눌림 매수 시 떨어지는 칼날이 되므로 신규 매수에서 제외한다.
+QUANT_ABOVE_MA60 = os.getenv("AI_TRADER_ABOVE_MA60", "1") == "1"
+# 단기·중기 정배열(MA20 >= MA60) 확인 종목만 신규 매수한다.
+QUANT_GOLDEN_MA = os.getenv("AI_TRADER_GOLDEN_MA", "1") == "1"
+# 손절 후 같은 종목 재진입 쿨다운(거래일). 연속 손절 휩소를 막는다.
+STOP_LOSS_COOLDOWN_DAYS = int(os.getenv("AI_TRADER_SL_COOLDOWN_DAYS", "5"))
+# 시장 내부 폭(Breadth) 브레이크: 유니버스 중 MA60↑ 비율이 이 값 미만이면 신규 매수 중단.
+MIN_BREADTH_PCT = float(os.getenv("AI_TRADER_MIN_BREADTH", "0.35"))
 LIVE_TRADING = os.getenv("AI_TRADER_LIVE", "0") == "1"  # 1 이어야만 실주문
 
 # --- 관찰 대상 유니버스. AI 가 이 안에서 스스로 고른다(선정도 AI 몫). ---
 UNIVERSE: list[str] = [s.strip() for s in os.getenv(
     "AI_TRADER_UNIVERSE",
-    "005930,000660,373220,207940,005380,035420,035720,068270,105560,051910,"
-    "247540,086520,196170,058470,277810,042700,022100,095340,900140,053610",
+    # 기본은 미장 대형주 20종목 — 토스 키 하나로 시세·주문이 다 된다. 국장은 6자리 코드를 넣으면 같이 본다.
+    "AAPL,MSFT,NVDA,AMZN,GOOGL,META,TSLA,AVGO,JPM,V,"
+    "LLY,MA,COST,WMT,XOM,JNJ,PG,NFLX,AMD,ORCL",
 ).split(",") if s.strip()]
 
 # --- 토스증권 OpenAPI ---
@@ -91,6 +109,8 @@ KIWOOM_MODE = os.getenv("KIWOOM_MODE", "demo")  # demo=모의투자 / real=실�
 _KW_SUFFIX = "" if KIWOOM_MODE == "real" else "_MOCK"
 KIWOOM_KEY = os.getenv(f"APP_KEY{_KW_SUFFIX}", "")
 KIWOOM_SECRET = os.getenv(f"APP_SECRET{_KW_SUFFIX}", "")
+# 국내 주문 창구: auto(기본: 키움 키 있으면 키움, 없으면 토스) | kiwoom | toss
+KR_VENUE = os.getenv("AI_TRADER_KR_VENUE", "auto").lower()
 
 # --- DART 전자공시 (재무제표 상세실적) ---
 DART_API_KEY = os.getenv("DART_API_KEY", "")
@@ -102,8 +122,10 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 
 # --- 판단 엔진 ---
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
-BRAIN_MODEL = os.getenv("AI_TRADER_MODEL", "claude-opus-5")
-RESEARCH_MODEL = os.getenv("AI_TRADER_RESEARCH_MODEL", "claude-opus-5")
+BRAIN_MODEL = os.getenv("AI_TRADER_MODEL", "claude-opus-5-5")   # Opus 5 보다 싸고($4/$20 per 1M) 최신
+RESEARCH_MODEL = os.getenv("AI_TRADER_RESEARCH_MODEL", "claude-opus-5-5")
+# API 백엔드의 생각 깊이. 낮추면 싸지만 판단 품질이 같이 떨어질 수 있다 — 바꾸면 페이퍼 기록으로 비교해라.
+BRAIN_EFFORT = os.getenv("AI_TRADER_EFFORT", "high")
 
 # --- 판단 백엔드: auto(기본) | api | cli | codex | off ---
 # auto는 API → Claude CLI → Codex CLI 순서다. 로컬 CLI는 로그인된 구독 한도를 쓴다.
@@ -122,8 +144,6 @@ CYCLE_SECONDS = int(os.getenv("AI_TRADER_CYCLE_SECONDS", "900"))  # 15분
 WATCH_SECONDS = int(os.getenv("AI_TRADER_WATCH_SECONDS", "3"))
 # 보유가 이만큼 움직이면 다음 사이클을 기다리지 않고 LLM 을 깨운다 (%).
 WATCH_JOLT_PCT = float(os.getenv("AI_TRADER_WATCH_JOLT_PCT", "3.0"))
-# 익절 문턱. 여기 닿으면 판단을 앞당긴다 — 파는 것은 brain 이 정한다.
-TAKE_PROFIT_PCT = float(os.getenv("AI_TRADER_TAKE_PROFIT", "10.0"))
 # mlflow 3.x 는 파일 스토어를 폐기했다 — 로컬 sqlite 가 기본.
 MLFLOW_URI = os.getenv("MLFLOW_TRACKING_URI") or f"sqlite:///{ROOT / 'lab' / 'mlflow.db'}"
 MLFLOW_EXPERIMENT = os.getenv("MLFLOW_EXPERIMENT", "ai-trader-darklab")
@@ -149,6 +169,25 @@ def market_of(symbol: str) -> str:
     if re.fullmatch(r"[A-Z][A-Z.\-]{0,9}", s):
         return "US"
     raise ValueError(f"어느 시장인지 알 수 없는 종목 표기: {symbol!r}")
+
+
+def market_weights(universe: list[str]) -> dict[str, float]:
+    """유니버스에 있는 시장끼리 자본을 똑같이 나눈다. 없는 시장은 0 — 거기로는 한 푼도 안 간다.
+
+    미장만 보면 {"KR": 0.0, "US": 1.0}, 섞으면 0.5 씩(예전 고정값). 표기를 못 읽는 종목은
+    여기서 세우지 않는다 — 그 종목은 시세·주문 단계에서 market_of 가 따로 막는다.
+    """
+    present = set()
+    for s in universe:
+        try:
+            present.add(market_of(s))
+        except ValueError:
+            continue
+    return {m: (1 / len(present) if m in present else 0.0) for m in MARKETS}
+
+
+# 총 모의자본에서 시장별로 실제 투입할 수 있는 상한. 현금은 공통 원화 장부에 남는다.
+MARKET_WEIGHTS: dict[str, float] = market_weights(UNIVERSE)
 
 
 def have_kiwoom_keys() -> bool:
@@ -211,3 +250,23 @@ def have_codex() -> bool:
 
 def have_brain() -> bool:
     return brain_backend() != "none"
+
+
+# --- 뉴스 판정 (선택). 헤드라인 톤을 분류기 API 에 읽힌다 — 측정이지 매매 신호가 아니다. ---
+# 키가 없으면 판정은 조용히 빠지고 랩은 예전과 똑같이 돈다. auto = 있는 키만 쓴다, off = 안 쓴다.
+TYPESAFE_API_KEY = os.getenv("TYPESAFE_API_KEY", "")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
+JUDGE_MODE = os.getenv("AI_TRADER_JUDGE", "auto")
+# 버전을 고정한다 — 판정을 나중에 적중률과 맞춰 볼 때 모델이 바뀌어 있으면 비교가 안 된다.
+JEV_MODEL = os.getenv("AI_TRADER_JEV_MODEL", "jev-1.14.0")
+DECISIONS_MODEL = os.getenv("AI_TRADER_DECISIONS_MODEL", "gpt-6-luna")
+# quant-fallback 전용: 헤드라인 약세 판정이 이 값 이상이면 그 종목은 이번에 사지 않는다.
+NEWS_VETO = float(os.getenv("AI_TRADER_NEWS_VETO", "0.6"))
+
+
+def have_jev() -> bool:
+    return JUDGE_MODE.lower() != "off" and bool(TYPESAFE_API_KEY)
+
+
+def have_decisions() -> bool:
+    return JUDGE_MODE.lower() != "off" and bool(OPENAI_API_KEY)

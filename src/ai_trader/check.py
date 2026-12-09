@@ -70,6 +70,19 @@ def _dart() -> list[tuple[str, str, str]]:
     return [(WARN, "DART 재무제표", "DART_API_KEY 없음 · 국내 종목 상세실적만 비활성")]
 
 
+def _judge() -> list[tuple[str, str, str]]:
+    """뉴스 판정은 선택이다. 키가 있는지만 보고 부르지는 않는다 — 부르면 과금된다."""
+    if C.JUDGE_MODE.lower() == "off":
+        return [(WARN, "뉴스 판정", "AI_TRADER_JUDGE=off · 헤드라인 판정 안 함")]
+    rows = []
+    for ok, label, model, key in ((C.have_jev(), "뉴스 판정 Jev", C.JEV_MODEL, "TYPESAFE_API_KEY"),
+                                  (C.have_decisions(), "뉴스 판정 Decisions", C.DECISIONS_MODEL,
+                                   "OPENAI_API_KEY")):
+        rows.append((OK, label, f"{model} · 키 있음 (연결은 첫 라이브 사이클에서 확인)") if ok
+                    else (WARN, label, f"{key} 없음 · 선택 — 없으면 이 판정만 빠진다"))
+    return rows
+
+
 def _telegram() -> list[tuple[str, str, str]]:
     """알림 경로. 루프는 사람 없이 도니까, 이게 꺼져 있으면 사고를 몇 시간 뒤에 안다."""
     from . import telegram as T
@@ -90,6 +103,8 @@ def _venue(market: str) -> list[tuple[str, str, str]]:
     label = f"{market} 주문"
     why = cls.unavailable()
     if why:
+        if not C.MARKET_WEIGHTS[market]:   # 유니버스에 없는 시장이다 — 막힌 게 아니라 안 쓰는 것이다
+            return [(WARN, label, f"{why} · 유니버스에 {market} 종목이 없어 안 써도 된다")]
         return [(NO, label, why)]
     try:
         venue = cls()
@@ -121,7 +136,9 @@ def _feed() -> list[tuple[str, str, str]]:
         status = OK if live else NO
         return [(status, "시세", f"토스 — {len(live)}/{len(C.UNIVERSE[:3])}종목 응답 {live}"),
                 (WARN, "장 운영", f"열림 · {data.session_label() or '해외'}" if feed.is_open()
-                 else f"닫힘 (사이클은 건너뛴다) · 주문 세션 {','.join(data.KR_SESSIONS)}")]
+                 else "닫힘 (사이클은 건너뛴다) · 주문 세션 " + " / ".join(
+                     [f"KR {','.join(data.KR_SESSIONS)}"] * bool(C.MARKET_WEIGHTS["KR"])
+                     + ["US 정규장 09:30~16:00 ET"] * bool(C.MARKET_WEIGHTS["US"])))]
     except Exception as exc:
         return [(NO, "시세", f"{type(exc).__name__}: {str(exc)[:140]}")]
 
@@ -138,7 +155,8 @@ def _data() -> list[tuple[str, str, str]]:
                      + (f" · 유니버스 {len(missing)}개 없음 {missing[:5]}" if missing else "")))
     except Exception as exc:
         rows.append((NO, "백테스트 데이터",
-                     f"{str(exc)[:100]} — python3 -m ai_trader.download --market kr"))
+                     f"{str(exc)[:100]} — python3 -m ai_trader.download --market "
+                     + ",".join(m.lower() for m in C.MARKETS if C.MARKET_WEIGHTS[m])))
     if benchmark.load().empty:
         rows.append((NO, "벤치마크", f"{C.BENCHMARK} 없음 — python3 -m ai_trader.benchmark"))
     else:
@@ -147,7 +165,7 @@ def _data() -> list[tuple[str, str, str]]:
 
 
 def describe() -> list[tuple[str, str, str]]:
-    rows = _env() + _brain() + _dart() + _telegram() + _feed()
+    rows = _env() + _brain() + _judge() + _dart() + _telegram() + _feed()
     for market in C.MARKETS:
         rows += _venue(market)
     return rows + _data()
@@ -158,19 +176,20 @@ ENV_TEMPLATE = """\
 # auto는 API → Claude CLI → Codex CLI 순서이며 Claude 한도가 끝나면 Codex로 넘어간다.
 ANTHROPIC_API_KEY=
 AI_TRADER_BRAIN=auto
-AI_TRADER_MODEL=claude-opus-5
-AI_TRADER_RESEARCH_MODEL=claude-opus-5
+AI_TRADER_MODEL=claude-opus-5-5
+AI_TRADER_RESEARCH_MODEL=claude-opus-5-5
 AI_TRADER_CODEX_MODEL=
 AI_TRADER_BRAIN_TIMEOUT=240
 
 # --- 토스증권 Open API (해외 주문 + 국내·해외 시세) ---
+# 미장만 한다면 키는 이 두 줄이 전부다 — 시세·모의투자·실매매가 다 된다. 키움·DART 는 선택.
 # WTS 로그인 > 설정 > Open API 에서 발급. 같은 화면의 '허용 IP 관리'에 이 PC 의 IP 도 등록해야 한다.
 TOSS_CLIENT_ID=
 TOSS_CLIENT_SECRET=
 # 비워두면 GET /api/v1/accounts 로 알아서 찾는다. 계좌가 여럿이면 쓸 accountSeq 를 적어라.
 TOSS_ACCOUNT=
 
-# --- DART 전자공시 (국내 종목 상세실적) ---
+# --- DART 전자공시 (국내 종목 상세실적, 선택) ---
 DART_API_KEY=
 
 # --- 텔레그램 알림 (체결·손절·킬스위치·엔진 오류) ---
@@ -180,7 +199,7 @@ DART_API_KEY=
 TELEGRAM_BOT_TOKEN=
 TELEGRAM_CHAT_ID=
 
-# --- 키움증권 REST (국내 주문 + 국내 시세) ---
+# --- 키움증권 REST (국내 주문 + 국내 시세, 선택 — 유니버스에 6자리 코드를 넣을 때만) ---
 # demo = mockapi.kiwoom.com (모의투자, 돈 안 걸림) / real = api.kiwoom.com
 KIWOOM_MODE=demo
 APP_KEY_MOCK=
@@ -194,6 +213,9 @@ APP_SECRET=
 AI_TRADER_LIVE=0
 
 # --- 선택 ---
+# 뉴스 헤드라인 판정 (Jev · OpenAI Decisions). 없으면 판정만 빠진다.
+# TYPESAFE_API_KEY=
+# OPENAI_API_KEY=
 # GS_QUANT_PATH=
 # AI_TRADER_DASH_TOKEN=
 """

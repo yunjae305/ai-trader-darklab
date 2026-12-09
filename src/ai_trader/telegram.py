@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import html
 import json
 import re
 import urllib.error
@@ -101,23 +102,23 @@ def _decision_text(r: dict) -> str | None:
         name = data.NAMES.get(sym, "")
     except Exception:
         name = ""
-    head = f"{r.get('action', '')} {sym}" + (f" {name}" if name else "")
-    lines = [f"{mark} <b>{head}</b> {status}",
+    head = html.escape(f"{r.get('action', '')} {sym}" + (f" {name}" if name else ""))
+    lines = [f"{mark} <b>{head}</b> {html.escape(str(status))}",
              f"{qty}주 @ {_money(r.get('price'))}"]
     if r.get("amount") is not None:
         lines[-1] += f" · {_money(r['amount'])}원"
     if r.get("realized_pnl") is not None:
         lines.append(f"실현 {_money(r['realized_pnl'])}원")
     if r.get("order_no"):
-        lines.append(f"주문번호 {r['order_no']}")
+        lines.append(f"주문번호 {html.escape(str(r['order_no']))}")
     if r.get("forced"):
-        lines.append(f"강제: {r['forced']}")
+        lines.append(f"강제: {html.escape(str(r['forced']))}")
     # 거부는 진단 정보라 조금 길게, 매수 근거는 첫 문장만. 알림은 폰에서 훑는 것이지
     # 읽는 것이 아니다 — 자세한 근거는 대시보드와 daily_log 에 그대로 남는다.
     if r.get("reason_rejected"):
-        lines.append(_brief(r["reason_rejected"], 140))
+        lines.append(html.escape(_brief(r["reason_rejected"], 140)))
     elif r.get("reason"):
-        lines.append(_brief(r["reason"], 80))
+        lines.append(html.escape(_brief(r["reason"], 80)))
     return "\n".join(lines)
 
 
@@ -132,7 +133,7 @@ def on_record(stream: str, record: dict) -> None:
             head = INCIDENT_KINDS.get(record.get("kind"))
             if not head:
                 return
-            detail = record.get("detail") or record.get("symbol") or ""
+            detail = html.escape(str(record.get("detail") or record.get("symbol") or ""))
             extra = f"\n{detail}" if detail else ""
             if record.get("pnl_pct") is not None:
                 extra += f"\n평가손익 {record['pnl_pct']}%"

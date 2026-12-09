@@ -35,7 +35,14 @@ def read(stream: str, limit: int | None = None) -> list[dict]:
     path = C.RESEARCH / f"{stream}.jsonl"
     if not path.exists():
         return []
-    rows = [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    rows = []
+    for ln in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not ln.strip():
+            continue
+        try:
+            rows.append(json.loads(ln))
+        except json.JSONDecodeError:
+            continue
     return rows[-limit:] if limit else rows
 
 
@@ -83,7 +90,9 @@ def mlflow_run(run_name: str, params: dict | None = None, tags: dict | None = No
         return
     mlflow.set_tracking_uri(C.MLFLOW_URI)
     mlflow.set_experiment(C.MLFLOW_EXPERIMENT)
-    with mlflow.start_run(run_name=run_name):
+    # 워크포워드 안에서 autoresearch 가 또 run 을 연다. nested 가 아니면 mlflow 가 예외를 던진다
+    # (활성 run 이 없으면 nested=True 도 그냥 최상위 run 이다).
+    with mlflow.start_run(run_name=run_name, nested=True):
         if params:
             mlflow.log_params({k: str(v)[:250] for k, v in params.items()})
         if tags:

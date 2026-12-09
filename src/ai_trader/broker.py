@@ -11,17 +11,26 @@ RoutedBroker  — 회계는 PaperBroker 그대로, 주문만 시장별 창구로
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal, InvalidOperation, ROUND_DOWN
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
 
 import requests
 
 from . import config as C
+
+TOSS_TOKEN_CACHE = C.LAB / "toss_token.json"
+TOSS_TOKEN_LOCK = C.LAB / "toss_token.lock"
 
 FEE_RATE = 0.00015  # 위탁수수료 근사
 TAX_RATE = 0.0018   # 매도 시 거래세 근사
@@ -74,6 +83,9 @@ class Position:
     sleeve: str
     qty: float  # 해외는 소수점 주식이 있다 (NVDA 0.113154주)
     avg: float
+    # 부분 익절을 이미 했는가. 한 번만 판다 — 안 그러면 +10% 위에 있는 동안 매 사이클 30%씩 깎인다.
+    # shortcut: 익절 뒤 추가 매수해도 다시 켜지지 않는다. 물타기 후 재익절이 필요해지면 그때 리셋한다.
+    trimmed: bool = False
 
     def value(self, price: float) -> float:
         return self.qty * base_price(self.symbol, price)
@@ -88,10 +100,13 @@ class PaperBroker:
     positions: dict[str, Position] = field(default_factory=dict)
     realized: dict[str, float] = field(default_factory=dict)
     day: str = ""
+    day_num: int = 0
     day_start_equity: float = 0.0
     # 기준자산을 '실계좌를 보고' 세운 거래일. 비어 있으면 아직 설정값으로만 세운 것이다.
     baseline_day: str = ""
     halted: bool = False
+    # 손절 후 재진입 쿨다운 만료 거래일 번호 ({symbol: until_day_num}). 장부에 영속된다.
+    sl_cooldown: dict[str, int] = field(default_factory=dict)
     fills: list[dict] = field(default_factory=list)
 
     mode = "paper"
@@ -119,9 +134,11 @@ class PaperBroker:
             positions={s: Position(**p) for s, p in raw["positions"].items()},
             realized=raw["realized"],
             day=raw["day"],
+            day_num=int(raw.get("day_num", 0)),
             day_start_equity=raw["day_start_equity"],
             baseline_day=raw.get("baseline_day", ""),
             halted=raw.get("halted", False),
+            sl_cooldown={k: int(v) for k, v in (raw.get("sl_cooldown") or {}).items()},
         )
         return b
 
@@ -139,9 +156,11 @@ class PaperBroker:
             "positions": {s: vars(p) for s, p in self.positions.items()},
             "realized": self.realized,
             "day": self.day,
+            "day_num": self.day_num,
             "day_start_equity": self.day_start_equity,
             "baseline_day": self.baseline_day,
             "halted": self.halted,
+            "sl_cooldown": self.sl_cooldown,
         }, ensure_ascii=False, indent=2)
         tmp = path.with_suffix(path.suffix + ".tmp")
         tmp.write_text(body, encoding="utf-8")
@@ -166,6 +185,7 @@ class PaperBroker:
         return {
             "mode": self.mode,
             "halted": self.halted,
+            "sl_cooldown": sorted(s for s, until in self.sl_cooldown.items() if self.day_num < until),
             "equity": round(self.equity(prices)),
             "day_start_equity": round(self.day_start_equity),
             "day_return_pct": round(self.day_return_pct(prices), 3),
@@ -219,6 +239,8 @@ class PaperBroker:
         if today == self.day:
             return False
         self.day = today
+        self.day_num += 1
+        self.sl_cooldown = {s: until for s, until in self.sl_cooldown.items() if self.day_num < until}
         self.day_start_equity = self.equity(prices)
         self.baseline_day = ""      # 새 거래일의 기준은 다음 계좌 동기화가 다시 세운다
         self.halted = False
@@ -279,7 +301,8 @@ class PaperBroker:
         if qty <= 0 or price <= 0:
             raise Rejected("qty/price must be positive")
         gross = qty * base_price(symbol, price)
-        proceeds = gross * (1 - FEE_RATE - TAX_RATE)
+        tax = TAX_RATE if C.market_of(symbol) == "KR" else 0.0
+        proceeds = gross * (1 - FEE_RATE - tax)
         realized = proceeds - base_price(symbol, pos.avg) * qty
         self.cash[pos.sleeve] += proceeds
         self.realized[pos.sleeve] = self.realized.get(pos.sleeve, 0.0) + realized
@@ -306,14 +329,47 @@ class PaperBroker:
             if not price or price <= 0:
                 continue  # 가격을 모르면 손실도 모른다. 모른 채로 팔지 않는다.
             pnl = pos.pnl_pct(price)
-            if pnl <= C.STOP_LOSS_PCT:
+            if pnl <= -abs(C.STOP_LOSS_PCT):
                 out.append({"symbol": sym, "sleeve": pos.sleeve, "qty": pos.qty,
                             "price": price, "pnl_pct": round(pnl, 2)})
         return out
 
+    def take_profit_hits(self, prices: dict[str, float]) -> list[dict]:
+        """평가익이 처음 +TAKE_PROFIT_PCT 에 닿은 보유의 일부 매도 목록. 매도는 exit() 가 한다."""
+        out = []
+        for sym, pos in self.positions.items():
+            price = prices.get(sym)
+            if pos.trimmed or not price or price <= 0:
+                continue
+            pnl = pos.pnl_pct(price)
+            if pnl < C.TAKE_PROFIT_PCT:
+                continue
+            qty = round_qty(sym, pos.qty * C.TAKE_PROFIT_FRACTION)
+            # 국내 1~3주처럼 30% 가 0주로 내려가면 '일부'를 팔 수 없다 — 전량을 대신 팔지 않는다.
+            if 0 < qty < pos.qty:
+                out.append({"symbol": sym, "sleeve": pos.sleeve, "qty": qty, "price": price,
+                            "pnl_pct": round(pnl, 2), "kind": "take_profit"})
+        return out
+
+    def guardrail_exits(self, prices: dict[str, float]) -> list[dict]:
+        """사람이 정한 경계로 나가는 매도 전부: 손절(전량) + 부분 익절. brain 보다 먼저 돈다."""
+        return ([{**h, "kind": "stop_loss"} for h in self.stop_loss_breaches(prices)]
+                + self.take_profit_hits(prices))
+
+    def exit(self, hit: dict) -> dict:
+        """경계 매도 한 건. 익절·쿨다운은 실제로 체결된 뒤에만 기록한다 — 미체결이면 다음 사이클에 다시 걸린다."""
+        fill = self.sell(hit["symbol"], hit["qty"], hit["price"])
+        if float(fill.get("qty") or 0) > 0:
+            if hit.get("kind") == "take_profit" and hit["symbol"] in self.positions:
+                self.positions[hit["symbol"]].trimmed = True
+            elif hit.get("kind") == "stop_loss" and C.STOP_LOSS_COOLDOWN_DAYS > 0:
+                self.sl_cooldown[hit["symbol"]] = self.day_num + C.STOP_LOSS_COOLDOWN_DAYS
+        return fill
+
     def check_kill_switch(self, prices: dict[str, float]) -> str | None:
+        """당일 손실 한도를 처음 넘었을 때만 사유를 돌려준다(이미 정지 상태면 None — 알림 폭주 방지)."""
         if self.halted:
-            return "already halted"
+            return None
         if self.day_return_pct(prices) <= -abs(C.DAILY_LOSS_KILL_PCT * 100):
             self.halted = True
             return f"daily loss {self.day_return_pct(prices):.2f}% breached kill-switch"
@@ -399,13 +455,22 @@ class Venue:
 
 
 class TossVenue(Venue):
-    """토스증권 OpenAPI — 해외주식 주문. 토스에는 모의투자 서버가 없다.
+    """토스증권 OpenAPI — 해외/국내 주문. 토스에는 모의투자 서버가 없다.
 
     그래서 실주문은 AI_TRADER_LIVE=1 일 때만 나간다. 시세 조회 토큰은 이 클래스가 쥔다
     (TossFeed 도 이 토큰을 쓴다 — 계좌 헤더 없이 시세만 부르는 경로다).
+    토스 토큰은 클라이언트당 1개만 유효하므로 프로세스 간 파일 캐시(lab/toss_token.json)로
+    공유하고, 401(token-revoked) 시 최신 캐시 재사용 또는 1회 재발급으로 복구한다.
     """
     market = "US"
+    currency = "USD"
     name = "토스증권"
+    CAN_CONFIRM = True
+    CONFIRM_TRIES, CONFIRM_WAIT = 3, 0.7
+    _tok_lock = threading.Lock()
+    _shared_token = ""
+    _shared_exp = 0.0
+    _shared_seq = ""
 
     def __init__(self):
         self._token = ""
@@ -417,25 +482,116 @@ class TossVenue(Venue):
     def unavailable() -> str:
         return "" if C.have_broker_keys() else "TOSS_CLIENT_ID / TOSS_CLIENT_SECRET 없음"
 
-    def token(self) -> str:
-        if self._token and time.time() < self._token_exp - 60:
-            return self._token
-        r = self.session.post(
-            f"{C.TOSS_BASE}/oauth2/token",
-            data={"grant_type": "client_credentials",
-                  "client_id": C.TOSS_CLIENT_ID,
-                  "client_secret": C.TOSS_CLIENT_SECRET},
-            timeout=10)
-        r.raise_for_status()
-        body = r.json()
-        self._token = body["access_token"]
-        self._token_exp = time.time() + int(body.get("expires_in", 3600))
-        return self._token
+    @staticmethod
+    def _key_hash() -> str:
+        return hashlib.sha256(C.TOSS_CLIENT_ID.encode("utf-8")).hexdigest()[:16]
+
+    @staticmethod
+    def _read_disk_token() -> tuple[str, float, str]:
+        try:
+            raw = json.loads(TOSS_TOKEN_CACHE.read_text(encoding="utf-8"))
+        except Exception:
+            return "", 0.0, ""
+        if raw.get("key") != TossVenue._key_hash():
+            return "", 0.0, ""
+        return str(raw.get("token") or ""), float(raw.get("exp") or 0.0), str(raw.get("seq") or "")
+
+    @staticmethod
+    def _write_disk_token(token: str, exp: float, seq: str = "") -> None:
+        try:
+            TOSS_TOKEN_CACHE.parent.mkdir(parents=True, exist_ok=True)
+            prev_tok, prev_exp, prev_seq = TossVenue._read_disk_token()
+            payload = {
+                "key": TossVenue._key_hash(),
+                "token": token or prev_tok,
+                "exp": exp or prev_exp,
+                "seq": seq or prev_seq,
+            }
+            tmp = TOSS_TOKEN_CACHE.with_suffix(f".tmp.{os.getpid()}")
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+            os.replace(tmp, TOSS_TOKEN_CACHE)
+        except Exception:
+            pass
+
+    def token(self, force_refresh: bool = False, failed_token: str = "") -> str:
+        now = time.time()
+        with TossVenue._tok_lock:
+            TOSS_TOKEN_LOCK.parent.mkdir(parents=True, exist_ok=True)
+            lock_fh = TOSS_TOKEN_LOCK.open("a+", encoding="utf-8") if fcntl else None
+            try:
+                if lock_fh and fcntl:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+                # 1) 디스크 캐시가 더 최신이면(다른 프로세스가 재발급) 우선 채택한다.
+                disk_tok, disk_exp, disk_seq = self._read_disk_token()
+                if disk_seq and not TossVenue._shared_seq:
+                    TossVenue._shared_seq = disk_seq
+                if disk_tok and now < disk_exp - 60 and disk_tok != failed_token:
+                    if force_refresh or disk_exp >= TossVenue._shared_exp:
+                        TossVenue._shared_token, TossVenue._shared_exp = disk_tok, disk_exp
+                        self._token, self._token_exp = disk_tok, disk_exp
+                        return self._token
+                # 2) 메모리 캐시가 유효하고 방금 실패한 토큰이 아니면 그대로 쓴다.
+                if (not force_refresh and TossVenue._shared_token
+                        and now < TossVenue._shared_exp - 60
+                        and TossVenue._shared_token != failed_token):
+                    self._token, self._token_exp = TossVenue._shared_token, TossVenue._shared_exp
+                    return self._token
+                # 3) 새로 발급하고 프로세스 간 공유 캐시에 원자적으로 기록한다.
+                r = self.session.post(
+                    f"{C.TOSS_BASE}/oauth2/token",
+                    data={"grant_type": "client_credentials",
+                          "client_id": C.TOSS_CLIENT_ID,
+                          "client_secret": C.TOSS_CLIENT_SECRET},
+                    timeout=10)
+                r.raise_for_status()
+                body = r.json()
+                self._token = body["access_token"]
+                self._token_exp = time.time() + int(body.get("expires_in", 3600))
+                TossVenue._shared_token, TossVenue._shared_exp = self._token, self._token_exp
+                self._write_disk_token(self._token, self._token_exp, TossVenue._shared_seq)
+                return self._token
+            finally:
+                if lock_fh:
+                    if fcntl:
+                        try:
+                            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                        except Exception:
+                            pass
+                    lock_fh.close()
+
+    def _request(self, method: str, path: str, *, account: bool = False,
+                 json_body: dict | None = None, params: dict | None = None) -> requests.Response:
+        """401(token-revoked)과 429(rate-limit)를 자동 복구하는 토스 공통 요청."""
+        last_resp = None
+        for attempt in range(3):
+            tok = self.token()
+            headers = {"Authorization": f"Bearer {tok}"}
+            if account:
+                headers["X-Tossinvest-Account"] = self.account_seq()
+            if json_body is not None:
+                headers["Content-Type"] = "application/json"
+            r = self.session.request(
+                method, f"{C.TOSS_BASE}{path}",
+                headers=headers, params=params, json=json_body, timeout=10)
+            last_resp = r
+            if r.status_code == 401 and attempt < 2:
+                self.token(force_refresh=True, failed_token=tok)
+                continue
+            if r.status_code == 429 and method.upper() == "GET" and attempt < 2:
+                try:
+                    wait = float(r.headers.get("Retry-After") or 1)
+                except ValueError:
+                    wait = 1.0
+                time.sleep(max(0.2, min(wait, 5.0)))
+                continue
+            return r
+        return last_resp
 
     def accounts(self) -> list[dict]:
         """계좌 목록. 계좌·주문 API 가 요구하는 accountSeq 가 여기서 나온다."""
-        r = self.session.get(f"{C.TOSS_BASE}/api/v1/accounts",
-                             headers={"Authorization": f"Bearer {self.token()}"}, timeout=10)
+        r = self._request("GET", "/api/v1/accounts", account=False)
         r.raise_for_status()
         return _first_list(r.json(), "accounts", "result", "items")
 
@@ -447,6 +603,13 @@ class TossVenue(Venue):
         """
         if self._seq:
             return self._seq
+        if TossVenue._shared_seq:
+            self._seq = TossVenue._shared_seq
+            return self._seq
+        _, _, disk_seq = self._read_disk_token()
+        if disk_seq:
+            self._seq = TossVenue._shared_seq = disk_seq
+            return self._seq
         rows = self.accounts()
         if not rows:
             raise Rejected("토스 계좌 목록이 비어 있다 — WTS 에서 Open API 사용 계좌를 확인하라")
@@ -454,6 +617,8 @@ class TossVenue(Venue):
         if seq is None:
             raise Rejected(f"계좌 응답에서 accountSeq 를 못 찾았다: {sorted(rows[0])}")
         self._seq = str(seq)
+        TossVenue._shared_seq = self._seq
+        self._write_disk_token(TossVenue._shared_token, TossVenue._shared_exp, self._seq)
         return self._seq
 
     def _headers(self, account: bool = False) -> dict:
@@ -463,8 +628,7 @@ class TossVenue(Venue):
         return h
 
     def holdings(self) -> dict:
-        r = self.session.get(f"{C.TOSS_BASE}/api/v1/holdings",
-                             headers=self._headers(account=True), timeout=10)
+        r = self._request("GET", "/api/v1/holdings", account=True)
         r.raise_for_status()
         return r.json()
 
@@ -477,15 +641,28 @@ class TossVenue(Venue):
             qty = _num(row.get("quantity", row.get("qty")))
             if not sym or qty <= 0:
                 continue
-            out.append({"symbol": sym, "qty": round_qty(sym, qty),
-                        "avg": _num(row.get("averagePurchasePrice",
-                                            row.get("avgPrice", row.get("purchasePrice"))))})
+            try:
+                if C.market_of(sym) != self.market:
+                    continue
+            except ValueError:
+                continue
+            last_px = row.get("currentPrice", row.get("lastPrice", row.get("marketPrice")))
+            raw_avg = next(
+                (row.get(k) for k in ("averagePurchasePrice", "avgPrice", "purchasePrice")
+                 if row.get(k) is not None and str(row.get(k)).strip() != ""),
+                None,
+            )
+            avg_val = _num(raw_avg) if raw_avg is not None else None
+            item = {"symbol": sym, "qty": round_qty(sym, qty),
+                    "avg": avg_val if (avg_val is not None and avg_val > 0) else None}
+            if last_px is not None and _num(last_px) > 0:
+                item["last"] = _num(last_px)
+            out.append(item)
         return out
 
     def cash(self) -> float:
-        r = self.session.get(f"{C.TOSS_BASE}/api/v1/buying-power",
-                             headers=self._headers(account=True),
-                             params={"currency": "USD"}, timeout=10)
+        r = self._request("GET", "/api/v1/buying-power", account=True,
+                          params={"currency": self.currency})
         r.raise_for_status()
         body = r.json()
         node = body.get("result", body)
@@ -493,14 +670,22 @@ class TossVenue(Venue):
 
     @staticmethod
     def order_body(symbol: str, side: str, qty: float, price: float) -> dict:
-        """토스가 받는 주문 본문. 소수점 규칙이 매수·매도에서 서로 다르다.
+        """토스가 받는 주문 본문. 국내(KR)와 해외(US) 규칙을 각각 맞춘다.
 
-        - 정수 수량      → 지정가(LIMIT) + quantity. 가격을 통제할 수 있으니 이쪽이 낫다.
-        - 소수점 매도    → 시장가(MARKET) + quantity (6자리까지)
-        - 소수점 매수    → 시장가(MARKET) + orderAmount (달러 금액). quantity 로 보내면
+        - 국내 (6자리)   → 지정가(LIMIT) + 정수 수량 + KRX 호가단위 내림 정수 가격
+        - 해외 정수 수량 → 지정가(LIMIT) + quantity. 가격을 통제할 수 있으니 이쪽이 낫다.
+        - 해외 소수점 매도 → 시장가(MARKET) + quantity (6자리까지)
+        - 해외 소수점 매수 → 시장가(MARKET) + orderAmount (달러 금액). quantity 로 보내면
                           400 invalid-request 다. 정규장 밖이면 422 가 온다.
         """
         body = {"symbol": symbol, "side": side, "clientOrderId": uuid.uuid4().hex[:32]}
+        if C.market_of(symbol) == "KR":
+            from .kiwoom import snap_price
+            iqty = int(round_qty(symbol, qty))
+            if iqty <= 0:
+                raise Rejected("국내 주문 수량은 1주 이상 정수여야 한다")
+            return {**body, "orderType": "LIMIT", "price": str(snap_price(price)),
+                    "quantity": str(iqty)}
         if float(qty).is_integer():
             return {**body, "orderType": "LIMIT", "price": _us_limit_price(price),
                     "quantity": str(int(qty))}
@@ -513,14 +698,19 @@ class TossVenue(Venue):
         if not C.LIVE_TRADING:
             return {"skipped": "AI_TRADER_LIVE != 1", "venue": self.name,
                     "symbol": symbol, "side": side, "qty": qty}
-        r = self.session.post(
-            f"{C.TOSS_BASE}/api/v1/orders",
-            headers={**self._headers(account=True), "Content-Type": "application/json"},
-            json=self.order_body(symbol, side, qty, price),
-            timeout=10)
+        # clientOrderId 를 한 번만 만들어 401 재시도 시에도 멱등성을 보장한다.
+        payload = self.order_body(symbol, side, qty, price)
+        r = self._request("POST", "/api/v1/orders", account=True, json_body=payload)
         if r.status_code >= 400:
             raise Rejected(f"toss {r.status_code}: {r.text[:200]}")
-        return r.json()
+        body = r.json()
+        node = body.get("result", body) if isinstance(body, dict) else {}
+        ord_no = node.get("orderId") or node.get("order_id") or body.get("orderId")
+        if isinstance(body, dict):
+            body.setdefault("venue", self.name)
+            if ord_no:
+                body.setdefault("ord_no", str(ord_no))
+        return body
 
     def buy_amount(self, symbol: str, amount_usd: float) -> dict:
         """해외주식을 달러 금액으로 시장가 매수한다. 소액 실계좌 검증에도 같은 경로를 쓴다."""
@@ -532,21 +722,58 @@ class TossVenue(Venue):
                     "symbol": symbol, "side": "BUY", "orderAmount": format(amount, "f")}
         body = {"symbol": symbol, "side": "BUY", "orderType": "MARKET",
                 "orderAmount": format(amount, "f"), "clientOrderId": uuid.uuid4().hex[:32]}
-        r = self.session.post(
-            f"{C.TOSS_BASE}/api/v1/orders",
-            headers={**self._headers(account=True), "Content-Type": "application/json"},
-            json=body, timeout=10)
+        r = self._request("POST", "/api/v1/orders", account=True, json_body=body)
         if r.status_code >= 400:
             raise Rejected(f"toss {r.status_code}: {r.text[:200]}")
         return r.json()
 
     def order_detail(self, order_id: str) -> dict:
         """주문 상태와 실제 체결 수량을 조회한다."""
-        r = self.session.get(f"{C.TOSS_BASE}/api/v1/orders/{order_id}",
-                             headers=self._headers(account=True), timeout=10)
+        r = self._request("GET", f"/api/v1/orders/{order_id}", account=True)
         if r.status_code >= 400:
             raise Rejected(f"toss {r.status_code}: {r.text[:200]}")
         return r.json()
+
+    def confirm(self, sent: dict, symbol: str, want_qty: float,
+                want_price: float) -> dict:
+        """토스 원장에서 실제 체결 수량·가격을 확인한다. 미체결 지정가를 보유로 착각하지 않는다."""
+        node = sent.get("result", sent) if isinstance(sent, dict) else {}
+        order_id = str(sent.get("ord_no") or node.get("orderId") or node.get("order_id") or "").strip()
+        if not order_id:
+            return {"filled_qty": 0.0, "fill_price": want_price, "open_qty": want_qty,
+                    "state": "UNKNOWN", "detail": "토스 응답에 orderId 가 없다"}
+        last_err = None
+        for i in range(self.CONFIRM_TRIES):
+            try:
+                raw = self.order_detail(order_id)
+                d = raw.get("result", raw) if isinstance(raw, dict) else {}
+                filled = _num(d.get("filledQuantity", d.get("executedQuantity", d.get("filledQty", 0))))
+                rem = d.get("remainingQuantity", d.get("unfilledQuantity", d.get("openQty")))
+                open_qty = _num(rem) if rem is not None else max(0.0, want_qty - filled)
+                px = _num(d.get("averageExecutionPrice", d.get("filledPrice", d.get("executionPrice"))))
+                status = str(d.get("status") or d.get("orderStatus") or "").upper()
+                if filled > 0 and open_qty <= QTY_EPSILON:
+                    state = "FILLED"
+                elif filled > 0:
+                    state = "PARTIALLY_FILLED"
+                elif status in ("CANCELED", "CANCELLED", "REJECTED", "EXPIRED"):
+                    state = status
+                else:
+                    state = "ACCEPTED"
+                if state in ("FILLED", "CANCELED", "CANCELLED", "REJECTED", "EXPIRED") or i == self.CONFIRM_TRIES - 1:
+                    return {
+                        "filled_qty": round_qty(symbol, filled),
+                        "fill_price": float(px or want_price),
+                        "open_qty": round_qty(symbol, open_qty),
+                        "state": state,
+                        "detail": status or "toss order_detail",
+                    }
+            except Exception as exc:
+                last_err = f"{type(exc).__name__}: {str(exc)[:80]}"
+            if i < self.CONFIRM_TRIES - 1:
+                time.sleep(self.CONFIRM_WAIT)
+        return {"filled_qty": 0.0, "fill_price": want_price, "open_qty": want_qty,
+                "state": "UNKNOWN", "detail": last_err or "토스 체결 조회 실패"}
 
 
 class KiwoomVenue(Venue):
@@ -666,7 +893,25 @@ class KiwoomVenue(Venue):
             raise Rejected(f"kiwoom: {exc}") from None
 
 
-VENUES = {"KR": KiwoomVenue, "US": TossVenue}
+class TossKrVenue(TossVenue):
+    """토스증권 OpenAPI — 국내주식 주문(KRW). 키움 키 없이 토스만으로 국장을 할 때 쓴다."""
+    market = "KR"
+    currency = "KRW"
+    name = "토스증권(국내)"
+
+
+def kr_venue_class() -> type[Venue]:
+    """국내 주문 창구 선택: AI_TRADER_KR_VENUE=toss|kiwoom|auto (auto 는 키움 우선, 없으면 토스)."""
+    if C.KR_VENUE == "toss":
+        return TossKrVenue
+    if C.KR_VENUE == "kiwoom":
+        return KiwoomVenue
+    if C.have_kiwoom_keys():
+        return KiwoomVenue
+    return TossKrVenue if C.have_broker_keys() else KiwoomVenue
+
+
+VENUES = {"KR": kr_venue_class(), "US": TossVenue}
 
 
 def _settle(broker, venue, sent, symbol, sleeve, side, want_qty, want_price) -> dict:
@@ -733,18 +978,23 @@ class RoutedBroker(PaperBroker):
         self.mode = "routed:" + "+".join(
             f"{m}={v.name}" for m, v in sorted(self.venues.items()))
 
-    def sync(self) -> dict:
+    def sync(self, prices: dict[str, float] | None = None) -> dict:
         """실계좌 잔고를 내부 장부로 끌어온다. 라이브 시작 전에 반드시 한 번 맞춘다.
 
-        내부 장부가 실계좌와 어긋나면 슬리브 회계·20% 상한·손절 -15% 가 전부 허구 위에서
+        내부 장부가 실계좌와 어긋나면 슬리브 회계·20% 상한·손절 -7% 가 전부 허구 위에서
         계산된다. 그래서 한 창구라도 못 읽으면 예외를 던진다 — 모른 채로 실매매하지 않는다.
 
         슬리브는 실계좌에 없는 개념이라 기존 장부의 배정을 유지하고, 처음 보는 종목은
         변동성을 모르므로 AGGRESSIVE 로 둔다(더 보수적인 상한이 걸리는 쪽).
         """
         known = {s: p.sleeve for s, p in self.positions.items()}
-        positions, cash_by_market, failed = {}, {}, {}
+        trimmed = {s for s, p in self.positions.items() if p.trimmed}   # 실계좌는 익절 이력을 모른다
+        positions, cash_by_market, failed, mark_prices = {}, {}, {}, dict(prices or {})
         for market, venue in self.venues.items():
+            # 유니버스에 없는 시장(예: US 전용 3만원 실행 시 KR)은 동기화에서 제외해 통합증거금 현금 중복 합산을 막는다.
+            has_pos = any(C.market_of(s) == market for s in self.positions)
+            if C.MARKET_WEIGHTS.get(market, 0) <= 0 and not has_pos:
+                continue
             try:
                 rows = venue.positions()
                 cash_by_market[market] = venue.cash()
@@ -753,28 +1003,34 @@ class RoutedBroker(PaperBroker):
                 continue
             for row in rows:
                 sym = row["symbol"]
-                if row.get("avg") is None:
-                    # 매입가를 모르면 손절 -15% 도 20% 상한도 계산할 수 없다.
-                    # 0 으로 채우고 넘어가면 그 종목은 영원히 수익률 +∞ 로 보인다.
+                if row.get("avg") is None or float(row["avg"]) <= 0:
+                    # 매입가를 모르면 손절 -7% 도 20% 상한도 계산할 수 없다.
+                    # 0 으로 채우고 넘어가면 그 종목은 영원히 수익률 0% 로 보인다.
                     failed[market] = f"{sym} 의 매입가를 증권사가 주지 않았다"
                     break
                 sleeve = known.get(sym, "AGGRESSIVE")
-                positions[sym] = Position(sym, sleeve, round_qty(sym, row["qty"]), float(row["avg"]))
+                positions[sym] = Position(sym, sleeve, round_qty(sym, row["qty"]), float(row["avg"]),
+                                          trimmed=sym in trimmed)
+                if sym not in mark_prices and row.get("last"):
+                    mark_prices[sym] = float(row["last"])
         if failed:
             raise RuntimeError("실계좌 잔고를 못 읽었다 — 장부를 맞추지 못한 채로는 실매매하지 않는다: "
                                + " / ".join(f"{m}: {w}" for m, w in failed.items()))
 
         self.positions = positions
+        self.cash_by_market = dict(cash_by_market)
         total_cash = sum(c * (C.USD_KRW if m == "US" else 1)
                          for m, c in cash_by_market.items())
+        # 소액 실전(예: AI_TRADER_MAX_BUDGET_KRW=30000)이면 실제 잔고가 더 많아도 예산 상한만 장부에 배정한다.
+        if C.MAX_BUDGET_KRW > 0 and total_cash > C.MAX_BUDGET_KRW:
+            ratio = C.MAX_BUDGET_KRW / total_cash
+            self.cash_by_market = {m: c * ratio for m, c in self.cash_by_market.items()}
+            total_cash = C.MAX_BUDGET_KRW
         # 슬리브별 현금은 증권사가 모른다. 사람이 정한 6:4 비율로 나눈다.
         self.cash = {k: total_cash * w for k, w in C.SLEEVES.items()}
-        # 기준자산은 '오늘 이 계좌가 시작한 자산'이다. fresh() 가 넣어 둔 C.START_CASH 는
-        # 실계좌와 아무 상관이 없는 설정값이다 — 1,000 만으로 출발한 장부가 500 만 계좌를
-        # 처음 보면 거래 한 건 없이 당일 -50% 가 되어 킬스위치가 내려갔다.
-        # 그래서 이 거래일에 아직 기준을 세운 적이 없으면 실제 자산으로 세운다.
-        # 같은 날 재시작은 already_started 가 막는다 — 누적 손실을 0 으로 지우지 않는다.
-        self.adopt_account_baseline(self.equity({s: p.avg for s, p in positions.items()}))
+        # 기준자산은 가능하면 시가(mark_prices), 없으면 매입가 기준으로 잡는다.
+        eval_px = {s: mark_prices.get(s, p.avg) for s, p in positions.items()}
+        self.adopt_account_baseline(self.equity(eval_px))
         return {"positions": len(positions), "cash": round(total_cash),
                 "by_market": {m: round(c, 2) for m, c in cash_by_market.items()},
                 "usd_krw": C.USD_KRW}
@@ -793,19 +1049,31 @@ class RoutedBroker(PaperBroker):
     def _probe(self) -> PaperBroker:
         return PaperBroker(
             cash=dict(self.cash),
-            positions={s: Position(p.symbol, p.sleeve, p.qty, p.avg)
+            positions={s: Position(p.symbol, p.sleeve, p.qty, p.avg, trimmed=p.trimmed)
                        for s, p in self.positions.items()},
-            realized=dict(self.realized), day=self.day,
+            realized=dict(self.realized), day=self.day, day_num=self.day_num,
             day_start_equity=self.day_start_equity, baseline_day=self.baseline_day,
-            halted=self.halted)
+            halted=self.halted, sl_cooldown=dict(self.sl_cooldown))
 
     def buy(self, symbol: str, sleeve: str, qty: float, price: float) -> dict:
         self.venue_for(symbol)               # 창구가 없으면 장부를 건드리기 전에 막는다
-        self._probe().buy(symbol, sleeve, qty, price)
-        sent = self._send(symbol, "BUY", qty, price)
+        market = C.market_of(symbol)
+        cbm = getattr(self, "cash_by_market", None)
+        if cbm is not None and market in cbm:
+            need_native = round_qty(symbol, qty) * float(price) * (1 + FEE_RATE)
+            if need_native > float(cbm[market]):
+                raise Rejected(
+                    f"insufficient {market} buying power: need {need_native:.2f}, have {cbm[market]:.2f}")
+        probe_fill = self._probe().buy(symbol, sleeve, qty, price)
+        sent = self._send(symbol, "BUY", probe_fill["qty"], price)
         if sent.get("skipped"):
             raise Rejected(str(sent["skipped"]))
-        return _settle(self, self.venue_for(symbol), sent, symbol, sleeve, "BUY", qty, price)
+        fill = _settle(self, self.venue_for(symbol), sent, symbol, sleeve, "BUY",
+                       probe_fill["qty"], price)
+        if cbm is not None and market in cbm and float(fill.get("qty") or 0) > 0:
+            used_native = float(fill["qty"]) * float(fill.get("price") or price) * (1 + FEE_RATE)
+            cbm[market] = max(0.0, float(cbm[market]) - used_native)
+        return fill
 
     def sell(self, symbol: str, qty: float, price: float) -> dict:
         self.venue_for(symbol)
@@ -835,22 +1103,22 @@ class HybridMockBroker(PaperBroker):
     def _probe(self) -> PaperBroker:
         return PaperBroker(
             cash=dict(self.cash),
-            positions={s: Position(p.symbol, p.sleeve, p.qty, p.avg)
+            positions={s: Position(p.symbol, p.sleeve, p.qty, p.avg, trimmed=p.trimmed)
                        for s, p in self.positions.items()},
-            realized=dict(self.realized), day=self.day,
+            realized=dict(self.realized), day=self.day, day_num=self.day_num,
             day_start_equity=self.day_start_equity, baseline_day=self.baseline_day,
-            halted=self.halted)
+            halted=self.halted, sl_cooldown=dict(self.sl_cooldown))
 
     def buy(self, symbol: str, sleeve: str, qty: float, price: float) -> dict:
-        self._probe().buy(symbol, sleeve, qty, price)
+        probe_fill = self._probe().buy(symbol, sleeve, qty, price)
         sent = None
         if C.market_of(symbol) == "KR":
             if self.kr is None:
                 raise Rejected("키움 모의투자 창구가 없다")
-            sent = self.kr.send(symbol, "BUY", qty, price)
-            return _settle(self, self.kr, sent, symbol, sleeve, "BUY", qty, price)
+            sent = self.kr.send(symbol, "BUY", probe_fill["qty"], price)
+            return _settle(self, self.kr, sent, symbol, sleeve, "BUY", probe_fill["qty"], price)
         return _settle(self, None, {"venue": "해외 로컬 모의원장", "paper": True},
-                       symbol, sleeve, "BUY", qty, price)
+                       symbol, sleeve, "BUY", probe_fill["qty"], price)
 
     def sell(self, symbol: str, qty: float, price: float) -> dict:
         probe_fill = self._probe().sell(symbol, qty, price)

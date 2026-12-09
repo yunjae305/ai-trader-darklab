@@ -10,7 +10,7 @@ import json
 import math
 from dataclasses import dataclass, field
 
-from . import benchmark, brain, broker as bk, config as C, data, journal
+from . import benchmark, brain, broker as bk, config as C, data, journal, regime
 
 
 @dataclass
@@ -71,17 +71,24 @@ def score(equity_curve: list[float]) -> dict:
     }
 
 
-def source_feed(source: str, paper: bool = True):
+def source_feed(source: str, paper: bool = True, end=None):
     """백테스트가 무엇을 재생할지 고른다.
 
     synthetic — 시드 고정 랜덤워크. 배선 점검용이지 시장이 아니다.
     history   — 내려받은 실제 일봉 (data/bars_1d.parquet). 진짜 백테스트는 이것이다.
     toss      — 토스 실시세를 그 자리에서 받아 재생.
+
+    end 를 주면 그 시각까지의 봉만 보인다 (history 전용). 워크포워드 학습 구간 밖을 못 보게 한다.
     """
+    if end is not None and source != "history":
+        raise ValueError(f"end 는 history 소스에서만 쓸 수 있다: {source}")
     if source == "history":
         from . import history
         hf = history.HistoryFeed.build(timeframes=["1d"])
-        hf.cursor = len(hf.clock) - 1          # 전 구간을 다 보이게 두고, 재생은 ReplayFeed 가 한다
+        if end is None:
+            hf.cursor = len(hf.clock) - 1      # 전 구간을 다 보이게 두고, 재생은 ReplayFeed 가 한다
+        else:
+            hf.seek(end)                       # end 이후 봉은 ReplayFeed 가 받아 가지도 못한다
         view = history.SymbolView(hf)
         missing = view.missing(C.UNIVERSE)
         if missing:
@@ -92,30 +99,41 @@ def source_feed(source: str, paper: bool = True):
 
 def run(days: int = 30, policy_text: str | None = None, paper: bool = True,
         start_cash: float | None = None, quiet: bool = False, mlf=None,
-        source: str = "synthetic") -> dict:
-    base = source_feed(source, paper=paper)
+        source: str = "synthetic", end=None) -> dict:
+    base = source_feed(source, paper=paper, end=end)
     feed = ReplayFeed.from_feed(base, C.UNIVERSE, days)
     broker = bk.PaperBroker.fresh(start_cash)
     if not feed.bars:
         raise RuntimeError("재생할 캔들이 없다 — 유니버스나 피드를 확인하라")
+    # 피드가 요청보다 짧게 주면 조용히 줄이지 않고 말한다 (토스 200봉 상한 같은 것)
+    playable = min(len(b) for b in feed.bars.values()) - feed.warmup + 1
+    dropped = [s for s in C.UNIVERSE if s not in feed.bars]
+    if playable < days or dropped:
+        print(f"[backtest] 요청 {days}일 중 {min(playable, days)}일만 재생된다 "
+              f"(캔들 부족, 웜업 {feed.warmup}봉). 빠진 종목 {len(dropped)}개: {dropped}")
 
     curve, day, stopped = [], 0, 0
+    labels, day_trades, scopes = [], [], set()   # 국면별 성과용: 그날 시장 국면·거래 수
     policy_used = True          # 사이클마다 AND 로 좁힌다. 재생이 0 사이클이면 평가도 없다.
     while day < days:
+        fills_before = len(broker.fills)   # 손절 매도까지 그날 거래로 센다
         prices = feed.prices(C.UNIVERSE)
         broker.roll_day(prices, today=f"bt-{day:03d}")
         broker.check_kill_switch(prices)  # 라이브와 같은 가드레일을 태운다
-        for hit in broker.stop_loss_breaches(prices):
+        for hit in broker.guardrail_exits(prices):
             try:
-                broker.sell(hit["symbol"], hit["qty"], hit["price"])
-                stopped += 1
+                broker.exit(hit)
+                stopped += hit["kind"] == "stop_loss"
             except bk.Rejected:
                 pass
-        snapshot = broker.snapshot(prices)
         observations = data.observe(feed, C.UNIVERSE, with_news=False)
+        # 그날까지의 종가만으로 잰 시장 국면. brain 은 스냅샷으로 같은 값을 본다.
+        market = regime.annotate(observations)   # 라이브와 같은 입력: 종목별 regime 도 단다
+        snapshot = {**broker.snapshot(prices), "market_regime": market}
         verdict = brain_decide(snapshot, observations, policy_text)
         # 한 사이클이라도 정책을 안 읽었으면 이 재생은 정책 평가가 아니다.
         policy_used = policy_used and bool(verdict.get("policy_used"))
+        scopes.add(verdict.get("policy_scope"))
         for d in brain.validate(verdict.get("decisions", []), snapshot, prices):
             try:
                 (broker.buy(d["symbol"], d["sleeve"], d["quantity"], prices[d["symbol"]])
@@ -124,6 +142,8 @@ def run(days: int = 30, policy_text: str | None = None, paper: bool = True,
             except bk.Rejected:
                 pass
         curve.append(broker.equity(prices))
+        labels.append(market["label"])
+        day_trades.append(len(broker.fills) - fills_before)
         journal.log_metrics(mlf, {"bt_equity": curve[-1]}, step=day)
         if not quiet and day % 5 == 0:
             print(f"  day {day:>3}: {curve[-1]:,.0f}원")
@@ -133,21 +153,26 @@ def run(days: int = 30, policy_text: str | None = None, paper: bool = True,
 
     prices = feed.prices(C.UNIVERSE)
     final = broker.snapshot(prices)
+    base_cash = start_cash if start_cash is not None else C.START_CASH
     result = {
-        "days": len(curve), "paper": paper, "source": source, "brain": verdict.get("brain"),
+        "days": len(curve), "requested_days": days, "paper": paper, "source": source, "brain": verdict.get("brain"),
         "policy_used": policy_used,
+        # modes = 퀀트 대역이 policy.md 의 국면 표만 읽었다 (산문은 안 읽었다)
+        "policy_scope": ("modes" if "modes" in scopes else "full") if policy_used else None,
         **score(curve),
         "stable_return_pct": round(
-            (final["sleeves"]["STABLE"]["equity"] / (C.START_CASH * C.SLEEVES["STABLE"]) - 1) * 100, 3),
+            (final["sleeves"]["STABLE"]["equity"] / (base_cash * C.SLEEVES["STABLE"]) - 1) * 100, 3),
         "aggressive_return_pct": round(
-            (final["sleeves"]["AGGRESSIVE"]["equity"] / (C.START_CASH * C.SLEEVES["AGGRESSIVE"]) - 1) * 100, 3),
+            (final["sleeves"]["AGGRESSIVE"]["equity"] / (base_cash * C.SLEEVES["AGGRESSIVE"]) - 1) * 100, 3),
         "trades": len(broker.fills),
+        "by_regime": regime.segment_stats(curve, labels, day_trades),
         "stop_loss_exits": stopped,
-        "vs_benchmark": benchmark.alpha(curve),
+        "vs_benchmark": benchmark.alpha(curve, end=end),
         "final": final,
         "equity_curve": [round(v) for v in curve],
     }
     journal.log_metrics(mlf, {k: v for k, v in result.items() if isinstance(v, (int, float))})
+    journal.log_metrics(mlf, regime.flat_metrics(result["by_regime"]))
     return result
 
 

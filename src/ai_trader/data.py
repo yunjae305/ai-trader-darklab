@@ -52,8 +52,31 @@ NAMES = {
     "196170": "알테오젠", "058470": "리노공업", "277810": "레인보우로보틱스",
     "042700": "한미반도체", "022100": "포스코DX", "095340": "ISC",
     "900140": "엘브이엠씨홀딩스", "053610": "프로텍",
+    "000990": "DB하이텍", "039030": "이오테크닉스", "084370": "유진테크",
+    "240810": "원익IPS", "047810": "한국항공우주", "042660": "한화오션",
+    "034020": "두산에너빌리티", "272210": "한화시스템", "009830": "한화솔루션",
+    "010120": "LS ELECTRIC", "055550": "신한지주", "030200": "KT",
+    "015760": "한국전력", "000100": "유한양행", "145020": "휴젤",
+    "192820": "코스맥스", "035900": "JYP Ent.", "041510": "에스엠",
+    "263750": "펄어비스", "066970": "엘앤에프",
+    "012330": "현대모비스", "000270": "기아", "086790": "하나금융지주",
+    "316140": "우리금융지주", "006800": "미래에셋증권", "071050": "한국금융지주",
+    "005830": "DB손해보험", "032830": "삼성생명", "017670": "SK텔레콤",
+    "032640": "LG유플러스", "009540": "HD한국조선해양", "010140": "삼성중공업",
+    "011200": "HMM", "003490": "대한항공", "004020": "현대제철",
+    "000720": "현대건설", "028260": "삼성물산", "064350": "현대로템",
+    "079550": "LIG넥스원", "090430": "아모레퍼시픽", "278470": "에이피알",
+    "271560": "오리온", "004370": "농심", "139480": "이마트",
+    "023530": "롯데쇼핑", "009150": "삼성전기", "011070": "LG이노텍",
+    "034220": "LG디스플레이", "128940": "한미약품", "006400": "삼성SDI",
+    "003670": "포스코퓨처엠", "067310": "하나마이크론", "036930": "주성엔지니어링",
+    "214150": "클래시스", "035760": "CJ ENM",
     "AAPL": "Apple", "MSFT": "Microsoft", "NVDA": "NVIDIA", "AMZN": "Amazon",
     "GOOGL": "Alphabet", "META": "Meta", "TSLA": "Tesla",
+    "AVGO": "Broadcom", "JPM": "JPMorgan Chase", "V": "Visa", "LLY": "Eli Lilly",
+    "MA": "Mastercard", "COST": "Costco", "WMT": "Walmart", "XOM": "Exxon Mobil",
+    "JNJ": "Johnson & Johnson", "PG": "Procter & Gamble", "NFLX": "Netflix",
+    "AMD": "AMD", "ORCL": "Oracle",
     "SPY": "SPDR S&P 500", "QQQ": "Invesco QQQ", "SPYM": "SPDR Portfolio S&P 500",
 }
 
@@ -135,21 +158,24 @@ class SyntheticFeed:
         start = datetime.now(KST).date() - timedelta(days=self.days - 1)
         for i, sym in enumerate(C.UNIVERSE):
             rnd = random.Random(self.seed + i)
-            price = rnd.uniform(20_000, 180_000)
+            # 해외는 달러 가격이다. 원화 규모를 그대로 쓰면 환산 뒤 한 주가 수천만 원이 된다.
+            us = C.market_of(sym) == "US"
+            price = rnd.uniform(20, 500) if us else rnd.uniform(20_000, 180_000)
+            floor, digits = (1.0, 2) if us else (500.0, 1)
             drift = rnd.uniform(-0.0012, 0.0018)
             sigma = rnd.uniform(0.012, 0.045)  # 종목마다 변동성이 다르다 → 안정/공격 구분 여지
             bars = []
             for d in range(self.days):
                 prev = price
-                price = max(500.0, price * (1 + rnd.gauss(drift, sigma)))
+                price = max(floor, price * (1 + rnd.gauss(drift, sigma)))
                 # 고가·저가가 없으면 ADX 와 매물대가 계산되지 않는다 — 봉을 온전히 만든다
                 wick = abs(rnd.gauss(0, sigma / 3))
                 bars.append({
                     "date": (start + timedelta(days=d)).isoformat(),
-                    "open": round(prev, 1),
-                    "high": round(max(prev, price) * (1 + wick), 1),
-                    "low": round(min(prev, price) * (1 - wick), 1),
-                    "close": round(price, 1),
+                    "open": round(prev, digits),
+                    "high": round(max(prev, price) * (1 + wick), digits),
+                    "low": round(min(prev, price) * (1 - wick), digits),
+                    "close": round(price, digits),
                     "volume": float(int(rnd.uniform(1e5, 9e6))),
                 })
             self._series[sym] = bars
@@ -183,20 +209,52 @@ class SyntheticFeed:
 @dataclass
 class TossFeed:
     source = "toss"
+    CANDLE_TTL = 60.0
 
     def __post_init__(self):
         from .broker import TossVenue
         self._auth = TossVenue()  # 시세는 계좌 헤더 없이 토큰만으로 부른다
-        self.session = requests.Session()
+        self._local = threading.local()
+        self._session_override = None
         self._cal: dict[str, tuple[float, bool]] = {}
+        self._candles: dict[tuple[str, int], tuple[float, list[dict]]] = {}
+        self._candle_lock = threading.Lock()
+
+    @property
+    def session(self) -> requests.Session:
+        override = getattr(self, "_session_override", None)
+        if override is not None:
+            return override
+        local = getattr(self, "_local", None)
+        if local is None:
+            local = threading.local()
+            self._local = local
+        sess = getattr(local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            local.session = sess
+        return sess
+
+    @session.setter
+    def session(self, value) -> None:
+        self._session_override = value
 
     def _get(self, path: str, **params):
-        for _ in range(3):
+        for attempt in range(3):
+            tok = self._auth.token()
             r = self.session.get(f"{C.TOSS_BASE}{path}",
-                                 headers={"Authorization": f"Bearer {self._auth.token()}"},
+                                 headers={"Authorization": f"Bearer {tok}"},
                                  params=params, timeout=10)
+            if r.status_code == 401 and attempt < 2:
+                # 다른 프로세스(대시보드/루프)가 토큰을 재발급해 무효화된 경우 즉시 복구한다.
+                self._auth.token(force_refresh=True, failed_token=tok)
+                continue
             if r.status_code == 429:  # 토스가 재시도 시점을 헤더로 알려준다
-                time.sleep(min(float(r.headers.get("Retry-After", 1)), 5))
+                try:
+                    wait = float(r.headers.get("Retry-After", 1))
+                except ValueError:
+                    wait = 1.0
+                time.sleep(max(0.2, min(wait, 5.0)))
                 continue
             r.raise_for_status()
             return r.json()
@@ -229,32 +287,57 @@ class TossFeed:
         return self.is_open(C.market_of(symbol))
 
     def candles(self, symbol: str, n: int = 60) -> list[dict]:
-        body = self._get("/api/v1/candles", symbol=symbol, interval="1d", count=n,
-                         adjusted="true")
-        node = body.get("result", body)
-        rows = node.get("candles", []) if isinstance(node, dict) else []
-        out = []
-        for row in rows:
-            close = row.get("close", row.get("closePrice"))
-            if close is None:
-                continue
-            def f(*keys, default=close):
-                for k in keys:
-                    if row.get(k) is not None:
-                        return float(row[k])
-                return float(default)
-            out.append({
-                "date": str(row.get("timestamp") or row.get("date") or "")[:10],
-                "open": f("open", "openPrice"),
-                "high": f("high", "highPrice"),
-                "low": f("low", "lowPrice"),
-                "close": float(close),
-                "volume": f("volume", default=0),
-            })
-        out.sort(key=lambda c: c["date"])  # 토스는 최신→과거로 준다
-        return out[-n:]
+        cache_key = (symbol, n)
+        lock = getattr(self, "_candle_lock", None)
+        cache = getattr(self, "_candles", None)
+        if lock is not None and cache is not None:
+            with lock:
+                hit = cache.get(cache_key)
+                if hit and time.time() - hit[0] < self.CANDLE_TTL:
+                    return [dict(b) for b in hit[1]]
+        # 토스는 한 번에 200봉까지만 준다. 더 길면 nextBefore 로 과거 페이지를 이어 받는다.
+        bars: dict[str, dict] = {}
+        before = None
+        while len(bars) < n:
+            params = {"symbol": symbol, "interval": "1d", "adjusted": "true",
+                      # before 는 inclusive 라 경계 봉 하나가 겹친다 — 그만큼 더 달라고 한다
+                      "count": min(n - len(bars) + (1 if before else 0), 200)}
+            if before:
+                params["before"] = before
+            body = self._get("/api/v1/candles", **params)
+            node = body.get("result", body)
+            node = node if isinstance(node, dict) else {}
+            seen = len(bars)
+            for row in node.get("candles") or []:
+                close = row.get("close", row.get("closePrice"))
+                if close is None:
+                    continue
+                def f(*keys, default=close):
+                    for k in keys:
+                        if row.get(k) is not None:
+                            return float(row[k])
+                    return float(default)
+                date = str(row.get("timestamp") or row.get("date") or "")[:10]
+                bars[date] = {
+                    "date": date,
+                    "open": f("open", "openPrice"),
+                    "high": f("high", "highPrice"),
+                    "low": f("low", "lowPrice"),
+                    "close": float(close),
+                    "volume": f("volume", default=0),
+                }
+            before = node.get("nextBefore")
+            if not before or len(bars) == seen:  # 마지막 페이지거나 더 받을 게 없다
+                break
+        out = sorted(bars.values(), key=lambda c: c["date"])[-n:]  # 토스는 최신→과거로 준다
+        if lock is not None and cache is not None:
+            with lock:
+                cache[cache_key] = (time.time(), out)
+        return [dict(b) for b in out]
 
     def prices(self, symbols: list[str]) -> dict[str, float]:
+        if not symbols:
+            return {}
         body = self._get("/api/v1/prices", symbols=",".join(symbols))
         rows = body.get("prices") or body.get("result") or []
         return {r.get("symbol"): float(r.get("lastPrice") or r.get("close") or
@@ -459,8 +542,9 @@ class SessionFeed:
     def prices(self, symbols: list[str]) -> dict[str, float]:
         active = [s for s in symbols if feed_open_for(self.live, s)]
         inactive = [s for s in symbols if s not in active]
-        out = self.closed.prices(inactive)
-        out.update(self.live.prices(active))
+        out = self.closed.prices(inactive) if inactive else {}
+        if active:
+            out.update(self.live.prices(active))
         return out
 
     def advance(self) -> bool:
@@ -490,6 +574,30 @@ def make_feed(paper: bool = True, live_data: bool = False):
     return SyntheticFeed()
 
 
+def _project_intraday_volume(bars: list[dict], market: str, source: str) -> tuple[list[dict], float]:
+    """실시간 장중 미완성 일봉의 거래량을 정규장 경과 비율로 환산한다(백테스트·과거봉은 미적용).
+
+    예: KRX 13:30(270분/390분 경과)이면 당일 거래량에 1.44배를 곱해 20일 평균과 같은 척도로 맞춘다.
+    장 초반 30분 미만 노이즈를 피하려고 30분 경과 후부터 적용하고 최대 4배로 상한을 둔다.
+    """
+    is_live = source in ("toss", "kiwoom", "session-aware") or source.startswith("routed")
+    if not is_live or market not in ("KR", "US") or not bars:
+        return bars, 1.0
+    now = datetime.now(KST if market == "KR" else ET)
+    bar_day = "".join(ch for ch in str(bars[-1].get("date") or "") if ch.isdigit())[:8]
+    if bar_day != now.strftime("%Y%m%d"):
+        return bars, 1.0
+    open_min = 9 * 60 if market == "KR" else 9 * 60 + 30
+    elapsed = now.hour * 60 + now.minute - open_min
+    if elapsed < 30 or elapsed >= 390:
+        return bars, 1.0
+    scale = round(min(390.0 / elapsed, 4.0), 3)
+    if scale <= 1.0:
+        return bars, 1.0
+    last = {**bars[-1], "volume": bars[-1]["volume"] * scale}
+    return [*bars[:-1], last], scale
+
+
 def observe(feed, symbols: list[str], with_news: bool = True,
             quant_mode: str = "trend") -> list[dict]:
     """brain 에게 넘길 관측 팩. 원자료 + 서술 통계 + 기술지표 + 퀀트 점수 + 헤드라인.
@@ -497,18 +605,25 @@ def observe(feed, symbols: list[str], with_news: bool = True,
     지표와 점수는 '측정'이지 '판단'이 아니다 — 무엇을 할지는 brain 만 정한다.
     그래서 quant 결과에서 매수/매도 결론(verdict·buy)은 애초에 만들지 않는다.
     """
+    source = str(getattr(feed, "source", ""))
+
     def one(sym: str) -> dict:
-        bars = feed.candles(sym, 60)
+        raw_bars = feed.candles(sym, 60)
+        market = C.market_of(sym)
+        bars, vol_scale = _project_intraday_volume(raw_bars, market, source)
         closes = [b["close"] for b in bars]
         vols = [b["volume"] for b in bars]
+        obs_stats = describe(closes, vols)
+        if vol_scale > 1.0:
+            obs_stats["intraday_vol_scale"] = vol_scale
         row = {
             "symbol": sym,
             "as_of": bars[-1].get("date", "") if bars else "",
-            "market": C.market_of(sym),
+            "market": market,
             "name": NAMES.get(sym, sym),
             "sector": sectors.of(sym),  # 모르면 빈 문자열. 추측해서 채우지 않는다.
             "closes_60d": [round(c, 1) for c in closes],
-            "observed": describe(closes, vols),
+            "observed": obs_stats,
             "news": news(sym) if with_news else [],
         }
         try:

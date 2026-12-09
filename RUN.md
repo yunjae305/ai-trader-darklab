@@ -123,11 +123,15 @@ PYTHONPATH=src python3 -m ai_trader.engine stop      # 정지
 어느 모드로 뜰지는 `.env` 가 정한다. `status` 의 `would_start_as` 로 미리 볼 수 있다.
 
 ```
+토스 키만                     →  모의 (토스 실시세 + 자체 장부) — 미장만이면 이게 기본이다
 KIWOOM_MODE=demo + 키움 키   →  모의 (국내 키움 모의주문 / 해외 로컬원장)
 AI_TRADER_LIVE=1            →  실계좌. 이 값은 버튼이 못 바꾼다
 ```
 
-장이 닫혀 있으면 사이클을 건너뛴다. 국장 09:00–15:30 KST.
+미장만 한다면 `.env` 에 넣을 키는 `TOSS_CLIENT_ID` / `TOSS_CLIENT_SECRET` 뿐이다
+(토스 WTS 허용 IP 등록 필수). 키움·DART 는 국장을 볼 때만 필요하다.
+
+장이 닫혀 있으면 사이클을 건너뛴다. 미장 09:30–16:00 ET (한국 시간 밤), 국장 09:00–15:30 KST.
 
 ---
 

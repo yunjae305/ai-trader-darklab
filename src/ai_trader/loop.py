@@ -5,12 +5,14 @@ import argparse
 import time
 import traceback
 
-from . import brain, broker as bk, config as C, correlation, data, journal
+from . import brain, broker as bk, config as C, correlation, data, journal, judge, regime
 
 
-def recent_history(feed, limit: int = 12, symbols: list[str] | None = None) -> list[dict]:
+def recent_history(feed, limit: int = 12, symbols: list[str] | None = None,
+                   prices: dict[str, float] | None = None) -> list[dict]:
     """과거 판단 + 그 뒤 실제로 가격이 어떻게 됐는지. 이것이 학습 신호다."""
     out = []
+    known = prices or {}
     for rec in journal.read("decisions", limit=limit * 3):
         # LLM 이 내지 않은 기록(스텁·퀀트 대역·손절 가드레일)을 '과거 내 판단'으로 먹이지 않는다
         if not brain.is_ai(rec.get("brain")):
@@ -19,12 +21,12 @@ def recent_history(feed, limit: int = 12, symbols: list[str] | None = None) -> l
         if symbols is not None and sym not in symbols:
             continue
         then = rec.get("price") or 0
-        now = feed.price(sym) if sym else 0
+        now = known.get(sym) if sym in known else (feed.price(sym) if sym else 0)
         out.append({
             "ts": rec.get("ts"), "symbol": sym, "action": rec.get("action"),
             "sleeve": rec.get("sleeve"), "quantity": rec.get("quantity"),
             "reason": rec.get("reason"),
-            "price_then": then, "price_now": round(now, 1),
+            "price_then": then, "price_now": round(now, 2 if sym and C.market_of(sym) == "US" else 1),
             "move_since_pct": round((now - then) / then * 100, 2) if then else None,
             "executed": rec.get("status"),
             # 거부 사유를 빼면 LLM 은 '왜 안 됐나'를 추측으로 메운다. 실제로
@@ -80,7 +82,8 @@ def _filled(fill: dict, symbol: str) -> dict:
         "fill_price": fill.get("price"),
         "amount": fill.get("cost", fill.get("proceeds")),   # 수수료·세금 포함 금액
         "realized_pnl": fill.get("realized_pnl"),
-        "order_no": sent.get("ord_no"),                     # 증권사 주문번호 — 원장 대조의 열쇠
+        "order_no": (sent.get("ord_no") or sent.get("orderId")
+                     or (sent.get("result") or {}).get("orderId")),  # 증권사 주문번호 — 원장 대조의 열쇠
         "venue": sent.get("venue"),
         "broker_response": sent or None,                    # 주문번호 필드명이 바뀌어도 원본은 남는다
     }
@@ -91,25 +94,28 @@ def _filled(fill: dict, symbol: str) -> dict:
 
 
 def enforce_stop_loss(broker, prices: dict[str, float]) -> list[dict]:
-    """손절선을 넘긴 보유를 전량 정리한다. brain 에게 묻지 않는다 — 사람이 정한 경계다.
+    """손절선을 넘긴 보유를 전량 정리하고, +10% 에 처음 닿은 보유는 일부 익절한다.
+    brain 에게 묻지 않는다 — 사람이 정한 경계다.
 
     매도가 실패해도 랩은 서지 않는다. 실패했다는 사실을 기록하고 다음 사이클에 다시 시도한다
     (보유가 남아 있으면 다음 사이클에도 같은 종목이 다시 걸린다).
     """
     out = []
-    for hit in broker.stop_loss_breaches(prices):
+    for hit in broker.guardrail_exits(prices):
+        why = (f"손절 가드레일 {C.STOP_LOSS_PCT}%" if hit["kind"] == "stop_loss" else
+               f"부분 익절 가드레일 +{C.TAKE_PROFIT_PCT}% 에서 {C.TAKE_PROFIT_FRACTION:.0%}")
         rec = {"symbol": hit["symbol"], "action": "SELL", "sleeve": hit["sleeve"],
-               "quantity": hit["qty"], "confidence": None, "forced": "stop_loss",
-               "reason": f"손절 가드레일 {C.STOP_LOSS_PCT}% — 평가손익 {hit['pnl_pct']}%",
+               "quantity": hit["qty"], "confidence": None, "forced": hit["kind"],
+               "reason": f"{why} — 평가손익 {hit['pnl_pct']}%",
                "price": round(hit["price"], 1), "brain": "guardrail", "mode": broker.mode}
         try:
-            fill = broker.sell(hit["symbol"], hit["qty"], hit["price"])
+            fill = broker.exit(hit)
             rec.update(_filled(fill, hit["symbol"]))
         except bk.Rejected as exc:
             rec.update(status="REJECTED", reason_rejected=str(exc))
         except Exception as exc:
             rec.update(status="ERROR", reason_rejected=f"{type(exc).__name__}: {exc}")
-        journal.jot("incidents", {"kind": "stop_loss", "symbol": hit["symbol"],
+        journal.jot("incidents", {"kind": hit["kind"], "symbol": hit["symbol"],
                                   "pnl_pct": hit["pnl_pct"], "status": rec["status"]})
         out.append(journal.jot("decisions", rec))
         broker.save()   # 체결 직후에 남긴다 — 여기서 죽으면 판 사실이 사라진다
@@ -128,35 +134,55 @@ def watch(broker, feed, seconds: int) -> str:
     """
     deadline = time.time() + seconds
     base: dict[str, float] = {}
+    retry_after: dict[str, float] = {}
+    price_fails = 0
+    last_open_check = time.time()
     while time.time() < deadline:
         time.sleep(min(C.WATCH_SECONDS, max(0.0, deadline - time.time())))
-        held = [p.symbol for p in broker.positions.values()]
+        if not feed.is_open():
+            return "market_closed"
+        # 닫힌 시장의 보유 종목은 감시·주문 대상에서 뺀다(혼합 KR+US 포트폴리오 오발주 방지).
+        held = [p.symbol for p in broker.positions.values() if data.feed_open_for(feed, p.symbol)]
         if not held:
-            continue                      # 들고 있는 게 없으면 볼 것도 없다
+            if time.time() - last_open_check >= 30:
+                last_open_check = time.time()
+            continue
         try:
             prices = {s: v for s, v in feed.prices(held).items() if v > 0}
-        except Exception:
+            price_fails = 0
+        except Exception as exc:
+            price_fails += 1
+            # 연속 조회 실패로 손절 감시가 장시간 눈멀어 있는 사고를 조용히 넘기지 않는다.
+            if price_fails in (5, 20) or (price_fails > 20 and price_fails % 60 == 0):
+                journal.jot("incidents", {
+                    "kind": "watch_price_failed",
+                    "detail": f"감시 시세 {price_fails}회 연속 실패: {type(exc).__name__}: {str(exc)[:140]}",
+                })
             continue                      # 조회 실패는 사건이 아니다
         if not prices:
             continue
-        if not feed.is_open():
-            return "market_closed"
 
         if broker.check_kill_switch(prices):
+            broker.save()
             journal.jot("incidents", {"kind": "kill_switch", "detail": "감시 중 당일 손실 한도"})
             return "kill_switch"
-        if enforce_stop_loss(broker, prices):
-            return "stop_loss"            # 현금이 생겼다 — 무엇을 할지는 brain 이 정한다
+        now_ts = time.time()
+        eligible_prices = {s: v for s, v in prices.items() if now_ts >= retry_after.get(s, 0.0)}
+        exits = enforce_stop_loss(broker, eligible_prices) if eligible_prices else []
+        if exits:
+            filled_exits = [e for e in exits if did_fill(e)]
+            for e in exits:
+                if not did_fill(e):
+                    # 미체결/거부된 손절·익절이 3초마다 무한 재시도·LLM 폭주를 일으키지 않게 60초 숨 고르기.
+                    retry_after[e["symbol"]] = now_ts + 60.0
+            if filled_exits:
+                kinds = {e.get("forced") for e in filled_exits}
+                return "stop_loss" if "stop_loss" in kinds else "take_profit"
 
         for pos in broker.positions.values():
             now = prices.get(pos.symbol)
             if not now:
                 continue
-            pnl = (now - pos.avg) / pos.avg * 100
-            if pnl >= C.TAKE_PROFIT_PCT:
-                journal.jot("incidents", {"kind": "take_profit_reached",
-                                          "symbol": pos.symbol, "pnl_pct": round(pnl, 2)})
-                return f"take_profit:{pos.symbol}"
             first = base.setdefault(pos.symbol, now)
             jolt = (now - first) / first * 100
             if abs(jolt) >= C.WATCH_JOLT_PCT:
@@ -168,8 +194,13 @@ def watch(broker, feed, seconds: int) -> str:
 
 def cycle(broker, feed, mlf=None, step: int | None = None, with_news: bool = True) -> dict:
     """한 사이클: 관측 → 판단 → 집행 → 기록. 어떤 단계가 죽어도 랩은 다음 사이클로 간다."""
-    active = [s for s in C.UNIVERSE if data.feed_open_for(feed, s)]
+    buyable = [s for s in C.UNIVERSE if data.feed_open_for(feed, s)]
+    # 유니버스 밖 보유(실계좌 동기화로 들어온 종목)도 값을 매긴다 — 안 그러면 손절·킬스위치가
+    # 그 손실을 못 보고, brain 도 팔 수 없다. 사는 것은 여전히 유니버스 안에서만이다.
+    active = buyable + [s for s in broker.positions
+                        if s not in C.UNIVERSE and data.feed_open_for(feed, s)]
     prices = feed.prices(active)
+    prices = {s: v for s, v in prices.items() if v > 0}   # 0 은 '모름'이다 — 평가액 0 으로 치면 가짜 손실이 된다
     broker.roll_day(prices)
     snapshot = broker.snapshot(prices)
     snapshot["diversification"] = held_correlation(broker, feed, active)
@@ -191,17 +222,37 @@ def cycle(broker, feed, mlf=None, step: int | None = None, with_news: bool = Tru
         snapshot["diversification"] = held_correlation(broker, feed, active)
 
     observations = data.observe(feed, active, with_news=with_news)
-    verdict = brain.decide(snapshot, observations, recent_history(feed, symbols=active))
+    if with_news:  # 헤드라인 판정은 라이브 전용이다. 키가 없으면 아무것도 안 붙는다.
+        observations = judge.annotate(observations)
+    # 판단에 들어간 판정을 기록에 같이 남긴다 — 판정이 적중률을 올리는지는 이걸로만 잴 수 있다.
+    judged = {o["symbol"]: o["news_judgment"] for o in observations if "news_judgment" in o}
+    # 종목별·시장 국면(지난 60봉 종가로만 잰 측정값). 기록에 남겨야 실전 성과를 국면별로 나눠 볼 수 있다.
+    market = regime.annotate(observations)
+    snapshot = {**snapshot, "market_regime": market}
+    verdict = brain.decide(snapshot, observations, recent_history(feed, symbols=active, prices=prices))
     orders = brain.validate(verdict.get("decisions", []), snapshot, active_prices,
-                            universe=active)
+                            universe=buyable, observations=observations,
+                            regime_mode=verdict.get("regime_mode"))
+
+    # LLM 판단에 1~3분이 걸리므로 실제 주문 직전에 최신 시세를 다시 조회해 묵은 지정가 체결 사고를 막는다.
+    if orders:
+        try:
+            fresh_px = {s: v for s, v in feed.prices([d["symbol"] for d in orders]).items() if v > 0}
+            prices.update(fresh_px)
+        except Exception:
+            pass
 
     for d in orders:
         sym = d["symbol"]
         price = prices.get(sym, 0)
         rec = {"symbol": sym, "action": d["action"], "sleeve": d["sleeve"],
                "quantity": d["quantity"], "confidence": d.get("confidence"),
-               "reason": d.get("reason", "")[:400], "price": round(price, 1),
-               "brain": verdict.get("brain"), "mode": broker.mode}
+               "reason": d.get("reason", "")[:400],
+               "price": round(price, 2 if C.market_of(sym) == "US" else 1),
+               "brain": verdict.get("brain"), "mode": broker.mode,
+               "market_regime": market.get("label")}
+        if sym in judged:
+            rec["news_judgment"] = judged[sym]
         try:
             fill = (broker.buy(sym, d["sleeve"], d["quantity"], price) if d["action"] == "BUY"
                     else broker.sell(sym, d["quantity"], price))
@@ -220,6 +271,7 @@ def cycle(broker, feed, mlf=None, step: int | None = None, with_news: bool = Tru
         broker.save()
 
     prices = feed.prices(active)
+    prices = {s: v for s, v in prices.items() if v > 0}
     after = broker.snapshot(prices)
     broker.save()
 
@@ -232,8 +284,11 @@ def cycle(broker, feed, mlf=None, step: int | None = None, with_news: bool = Tru
         "filled": sum(1 for r in results if did_fill(r)),
         "equity": after["equity"], "day_return_pct": after["day_return_pct"],
         "usage": verdict.get("usage", {}), "error": verdict.get("error"),
+        **({"news_judgment": judged} if judged else {}),
+        "market_regime": market, "regime_mode": verdict.get("regime_mode"),
     })
-    brain.remember_lesson(verdict.get("lesson", ""), verdict.get("brain", ""))
+    brain.remember_lesson(verdict.get("lesson", ""), verdict.get("brain", ""),
+                          regime_label=market.get("label"))
     journal.log_metrics(mlf, {
         "equity": after["equity"],
         "day_return_pct": after["day_return_pct"],
@@ -277,7 +332,8 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
     if args.mock:
-        print("[darklab] 모의자본 시장 상한: 국내 50% / 해외 50%")
+        print(f"[darklab] 모의자본 시장 상한: 국내 {C.MARKET_WEIGHTS['KR']:.0%} / "
+              f"해외 {C.MARKET_WEIGHTS['US']:.0%}")
     brain_name = C.brain_name()
     print(f"[darklab] broker={broker.mode} feed={feed.source} brain={brain_name}")
 
@@ -294,7 +350,7 @@ def main(argv: list[str] | None = None) -> int:
                 print("[darklab] 장 마감 — 사이클 건너뜀")
                 if args.once:
                     return 0
-                time.sleep(C.CYCLE_SECONDS)   # 닫힌 장은 들여다볼 것이 없다
+                time.sleep(min(C.CYCLE_SECONDS, 60))   # 개장 직후 손절을 놓치지 않도록 최대 60초만 대기
                 continue
             was_open = True
             started = time.time()
@@ -306,7 +362,7 @@ def main(argv: list[str] | None = None) -> int:
                               journal.cycle_report(out["snapshot"], out["decisions"], out["results"])))
                 print(f"[darklab] cycle {step}: 자산 {out['snapshot']['equity']:,}원 "
                       f"({out['snapshot']['day_return_pct']:+.2f}%), "
-                      f"체결 {sum(1 for r in out['results'] if r['status'] == 'FILLED')}건")
+                      f"체결 {sum(1 for r in out['results'] if did_fill(r))}건")
             except Exception:
                 journal.jot("incidents", {"kind": "cycle_crash",
                                           "trace": traceback.format_exc()[-1500:]})

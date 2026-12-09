@@ -15,6 +15,22 @@ body{margin:0;background:var(--bg);color:var(--ink);
   font:15px/1.5 -apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo",Pretendard,system-ui,sans-serif;
   padding:0 0 96px;-webkit-font-smoothing:antialiased}
 .wrap{max-width:560px;margin:0 auto;padding:0 18px}
+@media(min-width:900px){.wrap{max-width:920px}}
+.bt-btns{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
+.bt-btn{border:0;background:var(--tile);color:var(--ink);font:700 13.5px system-ui;padding:10px 15px;border-radius:12px;cursor:pointer;transition:background .15s}
+.bt-btn:hover{background:#E3DACB}
+.bt-btn.pri{background:var(--deep);color:#fff}
+.bt-btn:disabled{opacity:.5;cursor:not-allowed}
+.chart-box{background:var(--tile);border-radius:16px;padding:14px 12px 10px;margin-top:14px}
+.chart-leg{display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--dim);margin-top:6px}
+.pill{display:inline-flex;align-items:center;gap:6px;background:var(--tile);border-radius:99px;padding:5px 11px;font-size:12px;font-weight:700}
+.pill.live{background:#DCF2EA;color:#07694F}
+.bt-tbl{width:100%;border-collapse:collapse;font-size:13px;margin-top:10px}
+.bt-tbl th,.bt-tbl td{padding:10px 8px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
+.bt-tbl th:first-child,.bt-tbl td:first-child{text-align:left;white-space:normal}
+.bt-tbl th{color:var(--dim);font-weight:700;font-size:12px}
+.bt-tbl tr.hl{background:#E9F5F0}
+.bt-tbl tr:last-child td{border-bottom:0}
 .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
 
 /* 헤더 */
@@ -162,7 +178,7 @@ table.fn tr:last-child th,table.fn tr:last-child td{border-bottom:0}
 /* 하단 탭 */
 nav{position:fixed;left:0;right:0;bottom:0;background:rgba(240,235,227,.97);
   backdrop-filter:blur(14px);padding:9px 12px calc(9px + env(safe-area-inset-bottom))}
-nav .in{max-width:560px;margin:0 auto;display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+nav .in{max-width:680px;margin:0 auto;display:grid;grid-template-columns:repeat(5,1fr);gap:6px}
 nav button{border:0;background:transparent;color:var(--dim);font:700 12.5px system-ui;
   padding:11px 4px;border-radius:16px;display:grid;gap:5px;justify-items:center;cursor:pointer}
 nav button.on{background:var(--nav);color:#F6F2EA}
@@ -177,6 +193,7 @@ nav svg{width:21px;height:21px}
     <button class="rf" onclick="loadAll()">⟳</button>
   </div>
   <section id="tab-command" class="tab on"></section>
+  <section id="tab-backtest" class="tab"></section>
   <section id="tab-radar" class="tab"></section>
   <section id="tab-portfolio" class="tab"></section>
   <section id="tab-control" class="tab"></section>
@@ -193,6 +210,7 @@ nav svg{width:21px;height:21px}
 
 <nav><div class="in">
   <button class="on" data-tab="command"><svg viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="3" width="7.5" height="7.5" rx="2.2"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="2.2"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="2.2"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="2.2"/></svg>Command</button>
+  <button data-tab="backtest"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17l5-5 4 3 9-9"/><path d="M15 6h6v6"/><path d="M3 21h18"/></svg>Backtest</button>
   <button data-tab="radar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="7.5"/><circle cx="12" cy="12" r="2.2"/><path d="M12 1.5v3.4M12 19.1v3.4M1.5 12h3.4M19.1 12h3.4" stroke-linecap="round"/></svg>Radar</button>
   <button data-tab="portfolio"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="8.6"/><path d="M12 3.4v8.6l6.1 4" stroke-linecap="round"/></svg>Portfolio</button>
   <button data-tab="control"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M3 7.5h11M19.5 7.5h1.5M3 16.5h5.5M14 16.5h7"/><circle cx="17" cy="7.5" r="2.3"/><circle cx="11" cy="16.5" r="2.3"/></svg>Control</button>
@@ -214,6 +232,7 @@ const clip = (s, n) => { s = String(s ?? ''); if (s.length <= n) return s;
   const c = s.slice(0, n), sp = c.lastIndexOf(' ');
   return (sp > n * 0.6 ? c.slice(0, sp) : c).trimEnd() + '…'; };
 const CHEV = '<span class="chev">›</span>';
+const safeUrl = u => /^https?:\/\//i.test(String(u || '').trim()) ? String(u).trim() : '';
 
 async function api(p) {
   // 경로에 이미 쿼리가 있으면 ? 를 또 붙이면 안 된다 — 토큰이 앞 값에 먹힌다.
@@ -386,7 +405,7 @@ function renderCommand(d) {
             <div style="font-weight:700;font-size:13px;color:var(--green)">${esc(n.category)}
               <span style="color:var(--dim);font-weight:600">${esc(n.source)}</span></div>
             <div style="font-weight:700;margin-top:5px;font-size:16px;line-height:1.45">
-              ${n.link ? `<a class="plain" href="${esc(n.link)}" target="_blank" rel="noopener">${esc(n.title)}</a>` : esc(n.title)}</div>
+              ${safeUrl(n.link) ? `<a class="plain" href="${esc(safeUrl(n.link))}" target="_blank" rel="noopener noreferrer">${esc(n.title)}</a>` : esc(n.title)}</div>
           </div>${CHEV}
         </div>`).join('')
       : none('뉴스를 못 받았다 — 네트워크를 확인하라'));
@@ -609,7 +628,7 @@ function renderPortfolio(p, t, acct, ord) {
       <div class="grow">
         <div><span class="nm" style="font-size:16px">${esc(r.name)}</span>
           <span class="st st-${esc(r.status)}">${esc(r.status)}</span>
-          ${r.forced ? '<span class="st st-REJECTED">손절</span>' : ''}</div>
+          ${r.forced === 'take_profit' ? '<span class="st st-FILLED">부분익절</span>' : r.forced ? '<span class="st st-REJECTED">손절</span>' : ''}</div>
         <div class="why mono">${num(r.filled_qty ?? r.quantity)}주 @ ${num(r.price)}${
           r.filled_qty != null && r.filled_qty !== r.quantity ? ` <b class="neg">(요청 ${num(r.quantity)}주)</b>` : ''}${
           r.amount != null ? ` · ${won(r.amount)}` : ''}${
@@ -624,11 +643,181 @@ function renderPortfolio(p, t, acct, ord) {
       acct && acct.mode === 'mock' ? '키움증권 모의투자 · 주문 없는 조회' : '증권사가 말하는 실제 보유 · 조회 전용',
       brokerAccount(acct)) +
     ordersCard(ord) +
-    card('모의전략 통합원장', `자체 장부 · 국내 키움 모의 · 해외 로컬 모의 · 총 ${won(s.equity)} · 당일 ${pct(s.day_return_pct)}`,
+    card('모의전략 통합원장', `자체 장부 (${esc(s.mode || 'paper')}) · 총 ${won(s.equity)} · 당일 ${pct(s.day_return_pct)}`,
       `<div class="tiles" style="margin-top:0">${markets}</div><div class="tiles">${sleeves}</div>`) +
     card('보유 종목 비중', `${s.positions.length}종목 · 원화 환산`, allocation + pos) +
     card('분산', '같이 움직이는가', divBody) +
     card('실시간 거래 기록', `최근 ${t.rows.length}건 · 체결 · 거부 · 손절`, log);
+}
+
+/* --------------------------------------------------------------- Backtest */
+let BT_TIMER = null;
+
+function svgEquityChart(eq, bench, dates) {
+  if (!eq || eq.length < 2) return '';
+  const W = 640, H = 190, pad = 12;
+  const all = bench && bench.length === eq.length ? eq.concat(bench) : eq;
+  let lo = Math.min(...all), hi = Math.max(...all);
+  if (hi <= lo) { hi = lo + 1; }
+  const x = i => pad + (W - pad * 2) * (i / (eq.length - 1));
+  const y = v => H - pad - (H - pad * 2) * ((v - lo) / (hi - lo));
+  const pts = arr => arr.map((v, i) => `${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(' ');
+  const baseY = y(eq[0]).toFixed(1);
+  const bLine = bench && bench.length === eq.length
+    ? `<polyline fill="none" stroke="#9A9285" stroke-width="1.8" stroke-dasharray="4,4" points="${pts(bench)}"/>` : '';
+  const area = `${pts(eq)} ${x(eq.length-1).toFixed(1)},${H-pad} ${x(0).toFixed(1)},${H-pad}`;
+  return `<div class="chart-box">
+    <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block">
+      <line x1="${pad}" y1="${baseY}" x2="${W-pad}" y2="${baseY}" stroke="#D8D0C2" stroke-dasharray="3,3"/>
+      <polygon fill="rgba(15,157,118,0.12)" points="${area}"/>
+      ${bLine}
+      <polyline fill="none" stroke="#0F9D76" stroke-width="2.5" stroke-linejoin="round" points="${pts(eq)}"/>
+    </svg>
+    <div class="chart-leg">
+      <span>${esc(dates[0] || '')} ~ ${esc(dates[dates.length - 1] || '')}</span>
+      <span><b style="color:#0F9D76">━ 전략</b>${bLine ? ' &nbsp; <span style="color:#8D8579">┅ 벤치마크</span>' : ''} · 최저 ${won(lo)} / 최고 ${won(hi)}</span>
+    </div>
+  </div>`;
+}
+
+async function runBacktest(days) {
+  try {
+    await fetch('/api/backtest/run?days=' + encodeURIComponent(days) + '&t=' + encodeURIComponent(T), {method: 'POST'});
+    await pollBacktest();
+  } catch (e) {
+    alert('백테스트 실행 실패: ' + e.message);
+  }
+}
+
+async function pollBacktest() {
+  try {
+    const d = await api('/api/backtest');
+    BT_RUNNING = !!(d.job && d.job.status === 'running');
+    renderBacktest(d);
+    stampSync();
+    scheduleNext();
+  } catch (e) {}
+}
+
+function renderBacktest(d) {
+  const j = d.job || {};
+  const g = d.guardrails || {};
+  const m = j.metrics || {};
+  const running = j.status === 'running';
+  const statusPill = running
+    ? `<span class="pill live">● 실행 중 ${j.progress_pct}% (${j.day}/${j.total_days}일)</span>`
+    : j.status === 'done'
+    ? `<span class="pill live">✓ 완료 (${j.elapsed_sec}초 · ${esc(j.finished_at)})</span>`
+    : j.status === 'error'
+    ? `<span class="pill" style="background:#FBE0E1;color:#B92F34">✗ 오류</span>`
+    : `<span class="pill">대기 중 · 버튼을 눌러 실시간 재생</span>`;
+
+  const btns = `<div class="bt-btns">
+    <button class="bt-btn" ${running ? 'disabled' : ''} onclick="runBacktest(90)">90일</button>
+    <button class="bt-btn" ${running ? 'disabled' : ''} onclick="runBacktest(250)">1년 (250일)</button>
+    <button class="bt-btn" ${running ? 'disabled' : ''} onclick="runBacktest(750)">3년 (750일)</button>
+    <button class="bt-btn pri" ${running ? 'disabled' : ''} onclick="runBacktest(2500)">10년 전체 재생</button>
+  </div>`;
+
+  const progress = (running || j.status === 'done') ? `
+    <div style="margin-top:14px">
+      <div style="display:flex;justify-content:space-between;font-size:13px;color:var(--dim)">
+        <span>기준일 <b class="mono" style="color:var(--ink)">${esc(j.current_date || '—')}</b> · 국면 <b>${esc(j.current_regime || '—')}</b> → <b>${esc(j.active_mode || '—')}</b></span>
+        <span class="mono">${j.progress_pct || 0}%</span>
+      </div>
+      <div class="bar"><i style="width:${j.progress_pct || 0}%"></i></div>
+    </div>` : '';
+
+  const vs = j.vs_benchmark || {};
+  const liveTiles = m.total_return_pct != null ? `
+    <div class="tiles c3">
+      <div class="tile"><div class="k">누적 수익률</div><div class="v ${m.total_return_pct >= 0 ? 'pos' : 'neg'}">${pct(m.total_return_pct)}</div><div class="n">최종 ${won(m.final_equity)}</div></div>
+      <div class="tile"><div class="k">최대 낙폭(MDD)</div><div class="v neg">-${Number(m.max_drawdown_pct || 0).toFixed(2)}%</div><div class="n">위험조정 RA ${Number(m.risk_adjusted || 0).toFixed(3)}</div></div>
+      <div class="tile"><div class="k">거래 / 가드레일</div><div class="v">${num(m.trades)}건</div><div class="n">손절 ${num(m.stop_loss_exits)} · 익절 ${num(m.tp_exits)}</div></div>
+    </div>
+    ${vs.benchmark_return_pct != null ? `<div class="banner"><div class="txt">
+      <div class="t1">벤치마크(${esc(vs.benchmark)}) 대비 초과수익 <span class="${vs.alpha_pct >= 0 ? 'pos' : 'neg'}">${pct(vs.alpha_pct)}p</span></div>
+      <div class="t2">전략 ${pct(vs.strategy_return_pct)} vs ${esc(vs.benchmark)} ${pct(vs.benchmark_return_pct)} (${num(vs.bars_compared)}거래일 비교)</div>
+    </div></div>` : ''}` : '';
+
+  const chart = svgEquityChart(j.equity_curve, j.bench_curve, j.dates);
+  const errBox = j.error ? `<div class="warn">${esc(j.error)}</div>` : '';
+
+  const regEntries = Object.entries(j.by_regime || {}).sort((a, b) => a[0].localeCompare(b[0]));
+  const regCard = regEntries.length ? card('실시간 국면별 성과', '현재 재생 중인 백테스트의 시장 국면 분해',
+    `<div class="scroll"><table class="bt-tbl">
+      <tr><th>국면</th><th>일수</th><th>수익률</th><th>최대낙폭</th><th>거래</th></tr>
+      ${regEntries.map(([lab, s]) => `<tr>
+        <td class="mono"><b>${esc(lab)}</b></td><td>${num(s.days)}일</td>
+        <td class="${s.return_pct >= 0 ? 'pos' : 'neg'} mono"><b>${pct(s.return_pct)}</b></td>
+        <td class="mono">-${Number(s.max_drawdown_pct || 0).toFixed(2)}%</td>
+        <td class="mono">${num(s.trades)}건</td>
+      </tr>`).join('')}
+    </table></div>`) : '';
+
+  const tradesCard = (j.recent_trades || []).length ? card('백테스트 최근 체결', `최근 ${j.recent_trades.length}건 · 매수/매도/손절/부분익절`,
+    j.recent_trades.slice(0, 15).map(r => `<div class="row">
+      <span class="t">${esc(r.date)}</span>
+      <span class="badge b-${esc(r.action)}">${esc(r.action)}</span>
+      <div class="grow">
+        <div><span class="nm" style="font-size:15px">${esc(r.name)}</span> <span class="cd">${esc(r.symbol)}</span>
+          <span class="st ${r.kind === 'stop_loss' ? 'st-REJECTED' : r.kind === 'take_profit' ? 'st-FILLED' : ''}">${esc(r.kind)}</span></div>
+        <div class="why mono">${num(r.qty)}주 @ ${won(r.price)}${r.pnl_pct != null ? ` · 평가손익 <b class="${r.pnl_pct >= 0 ? 'pos' : 'neg'}">${pct(r.pnl_pct)}</b>` : ''}</div>
+      </div></div>`).join('')) : '';
+
+  const modeStr = Object.entries(d.policy_modes || {}).map(([k, v]) => `${k}: ${v}`).join(' · ');
+  const cfgCard = card('현재 적용 전략 (V1 최종 수렴안)', `유니버스 ${g.universe || 0}종목 · 벤치마크 ${esc(g.benchmark)} · 국내 창구 ${esc(g.kr_venue)}`, `
+    <div class="kv"><span>국면별 모드 (policy.md)</span><b class="mono">${esc(modeStr || '—')}</b></div>
+    <div class="kv"><span>손절 / 자동 부분익절</span><b><span class="neg">${g.stop_loss_pct}%</span> / <span class="pos">+${g.take_profit_pct}% (${g.take_profit_fraction}% 매도)</span></b></div>
+    <div class="kv"><span>진입·추세·안정화 필터</span><b class="mono">BUY≥${g.quant_buy} / SELL&lt;${g.quant_sell} · ${g.above_ma60 ? 'MA60↑' : ''}${g.golden_ma ? ' · MA20≥MA60' : ''} · 쿨다운 ${g.sl_cooldown_days || 0}일 · 시장폭 ${g.min_breadth_pct || 0}%↑</b></div>`);
+
+  const cv = d.cross_validation || {};
+  const cvCards = Object.entries(cv).map(([uname, items]) => card(
+    `10년 교차검증 · ${uname}`,
+    '학습 6년(2016~2022) · 블라인드 2년(2022~2024) · 실전 2년(2024~2026)',
+    `<div class="scroll"><table class="bt-tbl">
+      <tr><th>전략</th><th>학습 6Y</th><th>블라인드 2Y</th><th>실전 2Y</th><th>10년 누적</th><th>최대MDD</th><th>AvgRA</th></tr>
+      ${items.map(it => {
+        const s = it.segs || {}, isC = String(it.label || '').startsWith('C.');
+        return `<tr class="${isC ? 'hl' : ''}">
+          <td><b>${esc(it.label)}</b></td>
+          <td class="mono ${s.train.total_return_pct >= 0 ? 'pos' : 'neg'}">${pct(s.train.total_return_pct)}</td>
+          <td class="mono ${s.blind.total_return_pct >= 0 ? 'pos' : 'neg'}">${pct(s.blind.total_return_pct)}</td>
+          <td class="mono ${s.live.total_return_pct >= 0 ? 'pos' : 'neg'}">${pct(s.live.total_return_pct)}</td>
+          <td class="mono"><b>${pct(it.cum_10y)}</b></td>
+          <td class="mono neg">-${Number(it.max_mdd).toFixed(1)}%</td>
+          <td class="mono"><b>${Number(it.avg_ra).toFixed(2)}</b></td>
+        </tr>`;
+      }).join('')}
+    </table></div>`)).join('');
+
+  const le = d.live_experiments || {};
+  const leRows = le.results || [];
+  const leCard = le.status ? card(
+    '실시간 전략 개선 실험실 (Live Research)',
+    `${esc(le.phase || '')} · 완료 ${le.done || 0}/${le.total || 0} · 갱신 ${esc(le.updated_at || '—')}`,
+    `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+       <span class="pill ${le.status === 'running' ? 'live' : ''}">${le.status === 'running' ? '● 가설 탐색 중' : '✓ 실험 완료'}</span>
+       <span class="mono" style="font-size:12.5px;color:var(--dim)">현재 테스트: <b>${esc(le.current || '—')}</b></span>
+     </div>
+     <div class="bar" style="margin-top:10px"><i style="width:${le.total ? Math.round((le.done || 0) / le.total * 100) : 0}%"></i></div>
+     ${le.best_summary ? `<div class="banner" style="margin-top:10px"><div class="txt"><div class="t1">현재 1위 후보: ${esc(le.best_summary)}</div><div class="t2">${esc(le.best_detail || '')}</div></div></div>` : ''}
+     ${leRows.length ? `<div class="scroll"><table class="bt-tbl">
+       <tr><th>가설 / 전략</th><th>U3 적정31 (10Y / MDD / RA)</th><th>U2 미관측중견 (10Y / MDD / RA)</th><th>U1 대형20 (10Y / MDD / RA)</th><th>판정</th></tr>
+       ${leRows.map(r => `<tr class="${r.verdict === 'BEAT_C' ? 'hl' : ''}">
+         <td><b>${esc(r.name)}</b><div class="n">${esc(r.note || '')}</div></td>
+         <td class="mono">${r.u3 ? `${pct(r.u3.cum10y)} / -${r.u3.mdd}% / <b>${r.u3.ra}</b>` : '—'}</td>
+         <td class="mono">${r.u2 ? `${pct(r.u2.cum10y)} / -${r.u2.mdd}% / <b>${r.u2.ra}</b>` : '—'}</td>
+         <td class="mono">${r.u1 ? `${pct(r.u1.cum10y)} / -${r.u1.mdd}% / <b>${r.u1.ra}</b>` : '—'}</td>
+         <td><span class="st ${r.verdict === 'BEAT_C' ? 'st-FILLED' : r.verdict === 'BASE' ? '' : 'st-REJECTED'}">${esc(r.verdict)}</span></td>
+       </tr>`).join('')}
+     </table></div>` : none('첫 가설 계산 중…')}`) : '';
+
+  $('tab-backtest').innerHTML =
+    leCard +
+    card('실시간 백테스트 현황', '현재 전략(전략 C)으로 국장 실제 일봉을 재생하며 수익곡선·국면을 실시간 추적합니다',
+      statusPill + btns + progress + liveTiles + chart + errBox) +
+    cfgCard + regCard + tradesCard + cvCards;
 }
 
 /* ---------------------------------------------------------------- Control */
@@ -645,7 +834,9 @@ function renderControl(d) {
       <div class="kv"><span>국내/해외 상한</span><b>${d.guardrails.market_weights.KR * 100}% / ${d.guardrails.market_weights.US * 100}%</b></div>
       <div class="kv"><span>USD/KRW 환산</span><b>${Number(d.guardrails.usd_krw).toLocaleString('ko-KR')}</b></div>
       <div class="kv"><span>손절</span><b class="neg">${d.guardrails.stop_loss_pct}%</b></div>
-      <div class="kv"><span>익절 문턱</span><b class="pos">+${d.guardrails.take_profit_pct}% <span class="cap">(팔아야 하는 선이 아니라 팔아도 되는 문턱)</span></b></div>
+      <div class="kv"><span>부분 익절</span><b class="pos">+${d.guardrails.take_profit_pct}% 에서 ${d.guardrails.take_profit_fraction || 30}% 자동 1회</b></div>
+      <div class="kv"><span>국내 주문 창구</span><b>${esc(d.guardrails.kr_venue || '—')}</b></div>
+      <div class="kv"><span>국면별 모드</span><b class="mono">${esc(Object.entries(d.guardrails.regime_modes || {}).map(([k,v])=>k+':'+v).join(' · '))}</b></div>
       <div class="kv"><span>당일 정지</span><b class="neg">${d.guardrails.daily_loss_kill_pct}%</b></div>
       <div class="kv"><span>판단 주기</span><b>${d.guardrails.cycle_seconds}초</b></div>
       <div class="kv"><span>호가 감시</span><b>${d.guardrails.watch_seconds}초 <span class="cap">(LLM 미호출)</span></b></div>
@@ -661,27 +852,92 @@ function renderControl(d) {
 }
 
 /* ------------------------------------------------------------------- boot */
-async function loadAll() {
-  const set = (id, h) => $(id).innerHTML = h;
-  try { renderCommand(await api('/api/command')); }
-  catch (e) { set('tab-command', none('불러오기 실패: ' + e.message)); }
-  try { renderRadar(await api('/api/radar')); }
-  catch (e) { set('tab-radar', none('불러오기 실패: ' + e.message)); }
-  try { renderPortfolio(await api('/api/portfolio'), await api('/api/trades'),
-                        await api('/api/account').catch(e => ({error: e.message})),
-                        await api('/api/orders').catch(e => ({error: e.message}))); }
-  catch (e) { set('tab-portfolio', none('불러오기 실패: ' + e.message)); }
-  try { renderControl(await api('/api/control')); }
-  catch (e) { set('tab-control', none('불러오기 실패: ' + e.message)); }
-  $('sub').textContent = '부자가 되는 가장 빠른 지름길';
+let ACTIVE_TAB = 'command';
+let IN_FLIGHT = false;
+let AUTO_TIMER = null;
+let BT_RUNNING = false;
+
+function stampSync(label) {
+  const now = new Date().toTimeString().slice(0, 8);
+  $('sub').textContent = `자동 갱신 ON (${BT_RUNNING ? '0.8초' : '3초'}) · 마지막 ${now}` + (label ? ` · ${label}` : '');
 }
+
+async function loadTab(tab) {
+  const set = (id, h) => $(id).innerHTML = h;
+  if (tab === 'command') {
+    try { renderCommand(await api('/api/command')); }
+    catch (e) { set('tab-command', none('불러오기 실패: ' + e.message)); }
+  } else if (tab === 'backtest') {
+    try {
+      const d = await api('/api/backtest');
+      BT_RUNNING = !!(d.job && d.job.status === 'running');
+      renderBacktest(d);
+    } catch (e) { set('tab-backtest', none('백테스트 불러오기 실패: ' + e.message)); }
+  } else if (tab === 'radar') {
+    try { renderRadar(await api('/api/radar')); }
+    catch (e) { set('tab-radar', none('불러오기 실패: ' + e.message)); }
+  } else if (tab === 'portfolio') {
+    try {
+      const [p, t, a, o] = await Promise.all([
+        api('/api/portfolio'), api('/api/trades'),
+        api('/api/account').catch(e => ({error: e.message})),
+        api('/api/orders').catch(e => ({error: e.message})),
+      ]);
+      renderPortfolio(p, t, a, o);
+    } catch (e) { set('tab-portfolio', none('불러오기 실패: ' + e.message)); }
+  } else if (tab === 'control') {
+    try { renderControl(await api('/api/control')); }
+    catch (e) { set('tab-control', none('불러오기 실패: ' + e.message)); }
+  }
+}
+
+async function loadAll() {
+  if (IN_FLIGHT) return;
+  IN_FLIGHT = true;
+  try {
+    await Promise.allSettled(['command', 'backtest', 'radar', 'portfolio', 'control'].map(loadTab));
+    stampSync();
+  } finally {
+    IN_FLIGHT = false;
+  }
+}
+
+function scheduleNext() {
+  clearTimeout(AUTO_TIMER);
+  if (document.hidden) return;
+  const ms = (ACTIVE_TAB === 'backtest' && BT_RUNNING) ? 800 : 3000;
+  AUTO_TIMER = setTimeout(async () => {
+    if (!document.hidden && !IN_FLIGHT) {
+      IN_FLIGHT = true;
+      try {
+        await loadTab(ACTIVE_TAB);
+        if (ACTIVE_TAB !== 'backtest' && BT_RUNNING) await loadTab('backtest');
+        stampSync();
+      } finally {
+        IN_FLIGHT = false;
+      }
+    }
+    scheduleNext();
+  }, ms);
+}
+
 document.querySelectorAll('nav button').forEach(b => b.onclick = () => {
+  ACTIVE_TAB = b.dataset.tab;
   document.querySelectorAll('nav button').forEach(x => x.classList.toggle('on', x === b));
-  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('on', t.id === 'tab-' + b.dataset.tab));
+  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('on', t.id === 'tab-' + ACTIVE_TAB));
   scrollTo(0, 0);
+  loadTab(ACTIVE_TAB).then(() => { stampSync(); scheduleNext(); });
 });
-loadAll();
-setInterval(loadAll, 60000);
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) {
+    loadTab(ACTIVE_TAB).then(() => { stampSync(); scheduleNext(); });
+  } else {
+    clearTimeout(AUTO_TIMER);
+  }
+});
+
+loadAll().then(scheduleNext);
 </script>
 </body>
 </html>

@@ -1,0 +1,926 @@
+{
+  "U1: 대형 20종목 (Mega20)": [
+    {
+      "label": "A. 기존 기준선 (all-trend, SL-7, TP+10/30, B65/S40)",
+      "cfg": {
+        "table": {
+          "up": "trend",
+          "down": "trend",
+          "range": "trend"
+        },
+        "sl": -7.0,
+        "tp_pct": 10.0,
+        "tp_frac": 0.3,
+        "buy": 65.0,
+        "sell": 40.0,
+        "hold_none": false
+      },
+      "segs": {
+        "train": {
+          "total_return_pct": 58.332,
+          "max_drawdown_pct": 18.049,
+          "daily_vol_pct": 0.627,
+          "risk_adjusted": 2.9647,
+          "inv": 38.2,
+          "trades": 1079,
+          "sl": 95,
+          "tp": 136
+        },
+        "blind": {
+          "total_return_pct": 37.951,
+          "max_drawdown_pct": 16.381,
+          "daily_vol_pct": 0.873,
+          "risk_adjusted": 2.0791,
+          "inv": 36.5,
+          "trades": 388,
+          "sl": 43,
+          "tp": 52
+        },
+        "live": {
+          "total_return_pct": 29.917,
+          "max_drawdown_pct": 20.455,
+          "daily_vol_pct": 0.914,
+          "risk_adjusted": 1.3374,
+          "inv": 32.4,
+          "trades": 375,
+          "sl": 58,
+          "tp": 47
+        }
+      },
+      "cum_10y": 183.77,
+      "max_mdd": 20.455,
+      "avg_ra": 2.127
+    },
+    {
+      "label": "B. 국면표만 전환 (up=T,dn=N,rg=D, SL-7, TP+10/30, B65/S40)",
+      "cfg": {
+        "table": {
+          "up": "trend",
+          "down": "none",
+          "range": "dip"
+        },
+        "sl": -7.0,
+        "tp_pct": 10.0,
+        "tp_frac": 0.3,
+        "buy": 65.0,
+        "sell": 40.0,
+        "hold_none": false
+      },
+      "segs": {
+        "train": {
+          "total_return_pct": 54.619,
+          "max_drawdown_pct": 10.5,
+          "daily_vol_pct": 0.476,
+          "risk_adjusted": 4.5606,
+          "inv": 17.6,
+          "trades": 910,
+          "sl": 42,
+          "tp": 69
+        },
+        "blind": {
+          "total_return_pct": 30.283,
+          "max_drawdown_pct": 7.808,
+          "daily_vol_pct": 0.595,
+          "risk_adjusted": 3.2206,
+          "inv": 14.3,
+          "trades": 273,
+          "sl": 23,
+          "tp": 25
+        },
+        "live": {
+          "total_return_pct": 24.699,
+          "max_drawdown_pct": 7.458,
+          "daily_vol_pct": 0.645,
+          "risk_adjusted": 2.7133,
+          "inv": 12.0,
+          "trades": 248,
+          "sl": 21,
+          "tp": 22
+        }
+      },
+      "cum_10y": 151.2,
+      "max_mdd": 10.5,
+      "avg_ra": 3.498
+    },
+    {
+      "label": "C. 균형 추천안1 (up=T,dn=N,rg=D, SL-7, TP+15/30, B65/S30, holdN)",
+      "cfg": {
+        "table": {
+          "up": "trend",
+          "down": "none",
+          "range": "dip"
+        },
+        "sl": -7.0,
+        "tp_pct": 15.0,
+        "tp_frac": 0.3,
+        "buy": 65.0,
+        "sell": 30.0,
+        "hold_none": true
+      },
+      "segs": {
+        "train": {
+          "total_return_pct": 96.736,
+          "max_drawdown_pct": 12.206,
+          "daily_vol_pct": 0.626,
+          "risk_adjusted": 6.9936,
+          "inv": 37.3,
+          "trades": 732,
+          "sl": 114,
+          "tp": 75
+        },
+        "blind": {
+          "total_return_pct": 55.069,
+          "max_drawdown_pct": 9.65,
+          "daily_vol_pct": 0.702,
+          "risk_adjusted": 4.8508,
+          "inv": 32.7,
+          "trades": 236,
+          "sl": 38,
+          "tp": 29
+        },
+        "live": {
+          "total_return_pct": 39.513,
+          "max_drawdown_pct": 6.664,
+          "daily_vol_pct": 0.746,
+          "risk_adjusted": 4.6985,
+          "inv": 17.4,
+          "trades": 186,
+          "sl": 29,
+          "tp": 17
+        }
+      },
+      "cum_10y": 325.62,
+      "max_mdd": 12.206,
+      "avg_ra": 5.514
+    },
+    {
+      "label": "D. 방어 추천안2 (up=T,dn=N,rg=D, SL-5, TP+15/30, B70/S30, holdN)",
+      "cfg": {
+        "table": {
+          "up": "trend",
+          "down": "none",
+          "range": "dip"
+        },
+        "sl": -5.0,
+        "tp_pct": 15.0,
+        "tp_frac": 0.3,
+        "buy": 70.0,
+        "sell": 30.0,
+        "hold_none": true
+      },
+      "segs": {
+        "train": {
+          "total_return_pct": 63.794,
+          "max_drawdown_pct": 7.003,
+          "daily_vol_pct": 0.511,
+          "risk_adjusted": 7.4933,
+          "inv": 23.4,
+          "trades": 559,
+          "sl": 110,
+          "tp": 49
+        },
+        "blind": {
+          "total_return_pct": 37.612,
+          "max_drawdown_pct": 6.993,
+          "daily_vol_pct": 0.598,
+          "risk_adjusted": 4.3781,
+          "inv": 20.7,
+          "trades": 172,
+          "sl": 28,
+          "tp": 20
+        },
+        "live": {
+          "total_return_pct": 29.449,
+          "max_drawdown_pct": 5.629,
+          "daily_vol_pct": 0.667,
+          "risk_adjusted": 4.0364,
+          "inv": 13.0,
+          "trades": 169,
+          "sl": 34,
+          "tp": 15
+        }
+      },
+      "cum_10y": 191.78,
+      "max_mdd": 7.003,
+      "avg_ra": 5.303
+    },
+    {
+      "label": "E. 중립 적극안3 (up=T,dn=N,rg=D, SL-7, TP+15/30, B60/S30, holdN)",
+      "cfg": {
+        "table": {
+          "up": "trend",
+          "down": "none",
+          "range": "dip"
+        },
+        "sl": -7.0,
+        "tp_pct": 15.0,
+        "tp_frac": 0.3,
+        "buy": 60.0,
+        "sell": 30.0,
+        "hold_none": true
+      },
+      "segs": {
+        "train": {
+          "total_return_pct": 88.534,
+          "max_drawdown_pct": 17.651,
+          "daily_vol_pct": 0.734,
+          "risk_adjusted": 4.5671,
+          "inv": 46.4,
+          "trades": 905,
+          "sl": 157,
+          "tp": 80
+        },
+        "blind": {
+          "total_return_pct": 55.409,
+          "max_drawdown_pct": 13.992,
+          "daily_vol_pct": 0.857,
+          "risk_adjusted": 3.496,
+          "inv": 43.3,
+          "trades": 338,
+          "sl": 65,
+          "tp": 36
+        },
+        "live": {
+          "total_return_pct": 44.644,
+          "max_drawdown_pct": 8.935,
+          "daily_vol_pct": 0.865,
+          "risk_adjusted": 4.1338,
+          "inv": 26.1,
+          "trades": 286,
+          "sl": 47,
+          "tp": 23
+        }
+      },
+      "cum_10y": 323.81,
+      "max_mdd": 17.651,
+      "avg_ra": 4.066
+    },
+    {
+      "label": "F. 하락장만 회피 (up=T,dn=N,rg=T, SL-7, TP+15/30, B60/S30, holdN)",
+      "cfg": {
+        "table": {
+          "up": "trend",
+          "down": "none",
+          "range": "trend"
+        },
+        "sl": -7.0,
+        "tp_pct": 15.0,
+        "tp_frac": 0.3,
+        "buy": 60.0,
+        "sell": 30.0,
+        "hold_none": true
+      },
+      "segs": {
+        "train": {
+          "total_return_pct": 74.909,
+          "max_drawdown_pct": 25.277,
+          "daily_vol_pct": 0.824,
+          "risk_adjusted": 2.7641,
+          "inv": 58.7,
+          "trades": 815,
+          "sl": 156,
+          "tp": 94
+        },
+        "blind": {
+          "total_return_pct": 30.43,
+          "max_drawdown_pct": 17.353,
+          "daily_vol_pct": 1.042,
+          "risk_adjusted": 1.569,
+          "inv": 60.1,
+          "trades": 308,
+          "sl": 62,
+          "tp": 34
+        },
+        "live": {
+          "total_return_pct": 38.265,
+          "max_drawdown_pct": 24.566,
+          "daily_vol_pct": 1.275,
+          "risk_adjusted": 1.4256,
+          "inv": 47.2,
+          "trades": 321,
+          "sl": 77,
+          "tp": 32
+        }
+      },
+      "cum_10y": 215.43,
+      "max_mdd": 25.277,
+      "avg_ra": 1.92
+    }
+  ],
+  "U2: 중견·중소 20종목 (Mid20 - 완전 미관측)": [
+    {
+      "label": "A. 기존 기준선 (all-trend, SL-7, TP+10/30, B65/S40)",
+      "cfg": {
+        "table": {
+          "up": "trend",
+          "down": "trend",
+          "range": "trend"
+        },
+        "sl": -7.0,
+        "tp_pct": 10.0,
+        "tp_frac": 0.3,
+        "buy": 65.0,
+        "sell": 40.0,
+        "hold_none": false
+      },
+      "segs": {
+        "train": {
+          "total_return_pct": 4.083,
+          "max_drawdown_pct": 26.151,
+          "daily_vol_pct": 0.638,
+          "risk_adjusted": 0.1469,
+          "inv": 40.0,
+          "trades": 1152,
+          "sl": 129,
+          "tp": 144
+        },
+        "blind": {
+          "total_return_pct": 19.433,
+          "max_drawdown_pct": 13.482,
+          "daily_vol_pct": 0.745,
+          "risk_adjusted": 1.2762,
+          "inv": 45.3,
+          "trades": 463,
+          "sl": 57,
+          "tp": 67
+        },
+        "live": {
+          "total_return_pct": 26.891,
+          "max_drawdown_pct": 15.6,
+          "daily_vol_pct": 0.847,
+          "risk_adjusted": 1.5414,
+          "inv": 33.7,
+          "trades": 442,
+          "sl": 67,
+          "tp": 58
+        }
+      },
+      "cum_10y": 57.74,
+      "max_mdd": 26.151,
+      "avg_ra": 0.988
+    },
+    {
+      "label": "B. 국면표만 전환 (up=T,dn=N,rg=D, SL-7, TP+10/30, B65/S40)",
+      "cfg": {
+        "table": {
+          "up": "trend",
+          "down": "none",
+          "range": "dip"
+        },
+        "sl": -7.0,
+        "tp_pct": 10.0,
+        "tp_frac": 0.3,
+        "buy": 65.0,
+        "sell": 40.0,
+        "hold_none": false
+      },
+      "segs": {
+        "train": {
+          "total_return_pct": 8.516,
+          "max_drawdown_pct": 13.379,
+          "daily_vol_pct": 0.414,
+          "risk_adjusted": 0.5757,
+          "inv": 14.8,
+          "trades": 857,
+          "sl": 54,
+          "tp": 48
+        },
+        "blind": {
+          "total_return_pct": -4.594,
+          "max_drawdown_pct": 10.037,
+          "daily_vol_pct": 0.392,
+          "risk_adjusted": -0.4019,
+          "inv": 12.8,
+          "trades": 323,
+          "sl": 31,
+          "tp": 15
+        },
+        "live": {
+          "total_return_pct": 18.152,
+          "max_drawdown_pct": 5.637,
+          "daily_vol_pct": 0.628,
+          "risk_adjusted": 2.4988,
+          "inv": 15.0,
+          "trades": 292,
+          "sl": 30,
+          "tp": 30
+        }
+      },
+      "cum_10y": 22.32,
+      "max_mdd": 13.379,
+      "avg_ra": 0.891
+    },
+    {
+      "label": "C. 균형 추천안1 (up=T,dn=N,rg=D, SL-7, TP+15/30, B65/S30, holdN)",
+      "cfg": {
+        "table": {
+          "up": "trend",
+          "down": "none",
+          "range": "dip"
+        },
+        "sl": -7.0,
+        "tp_pct": 15.0,
+        "tp_frac": 0.3,
+        "buy": 65.0,
+        "sell": 30.0,
+        "hold_none": true
+      },
+      "segs": {
+        "train": {
+          "total_return_pct": 14.455,
+          "max_drawdown_pct": 21.049,
+          "daily_vol_pct": 0.553,
+          "risk_adjusted": 0.6396,
+          "inv": 32.7,
+          "trades": 724,
+          "sl": 125,
+          "tp": 46
+        },
+        "blind": {
+          "total_return_pct": 15.077,
+          "max_drawdown_pct": 10.579,
+          "daily_vol_pct": 0.552,
+          "risk_adjusted": 1.2428,
+          "inv": 30.8,
+          "trades": 285,
+          "sl": 45,
+          "tp": 20
+        },
+        "live": {
+          "total_return_pct": 22.82,
+          "max_drawdown_pct": 7.608,
+          "daily_vol_pct": 0.683,
+          "risk_adjusted": 2.4561,
+          "inv": 22.1,
+          "trades": 256,
+          "sl": 44,
+          "tp": 28
+        }
+      },
+      "cum_10y": 61.77,
+      "max_mdd": 21.049,
+      "avg_ra": 1.446
+    },
+    {
+      "label": "D. 방어 추천안2 (up=T,dn=N,rg=D, SL-5, TP+15/30, B70/S30, holdN)",
+      "cfg": {
+        "table": {
+          "up": "trend",
+          "down": "none",
+          "range": "dip"
+        },
+        "sl": -5.0,
+        "tp_pct": 15.0,
+        "tp_frac": 0.3,
+        "buy": 70.0,
+        "sell": 30.0,
+        "hold_none": true
+      },
+      "segs": {
+        "train": {
+          "total_return_pct": 15.302,
+          "max_drawdown_pct": 13.038,
+          "daily_vol_pct": 0.426,
+          "risk_adjusted": 1.0579,
+          "inv": 20.1,
+          "trades": 533,
+          "sl": 120,
+          "tp": 32
+        },
+        "blind": {
+          "total_return_pct": 2.82,
+          "max_drawdown_pct": 11.209,
+          "daily_vol_pct": 0.42,
+          "risk_adjusted": 0.2233,
+          "inv": 22.5,
+          "trades": 202,
+          "sl": 46,
+          "tp": 11
+        },
+        "live": {
+          "total_return_pct": 15.463,
+          "max_drawdown_pct": 6.273,
+          "daily_vol_pct": 0.589,
+          "risk_adjusted": 1.9668,
+          "inv": 15.5,
+          "trades": 208,
+          "sl": 46,
+          "tp": 22
+        }
+      },
+      "cum_10y": 36.89,
+      "max_mdd": 13.038,
+      "avg_ra": 1.083
+    },
+    {
+      "label": "E. 중립 적극안3 (up=T,dn=N,rg=D, SL-7, TP+15/30, B60/S30, holdN)",
+      "cfg": {
+        "table": {
+          "up": "trend",
+          "down": "none",
+          "range": "dip"
+        },
+        "sl": -7.0,
+        "tp_pct": 15.0,
+        "tp_frac": 0.3,
+        "buy": 60.0,
+        "sell": 30.0,
+        "hold_none": true
+      },
+      "segs": {
+        "train": {
+          "total_return_pct": -3.269,
+          "max_drawdown_pct": 27.974,
+          "daily_vol_pct": 0.68,
+          "risk_adjusted": -0.1102,
+          "inv": 45.5,
+          "trades": 1020,
+          "sl": 183,
+          "tp": 65
+        },
+        "blind": {
+          "total_return_pct": 22.895,
+          "max_drawdown_pct": 12.527,
+          "daily_vol_pct": 0.703,
+          "risk_adjusted": 1.6089,
+          "inv": 43.3,
+          "trades": 414,
+          "sl": 64,
+          "tp": 25
+        },
+        "live": {
+          "total_return_pct": 34.109,
+          "max_drawdown_pct": 12.203,
+          "daily_vol_pct": 0.804,
+          "risk_adjusted": 2.4351,
+          "inv": 29.6,
+          "trades": 313,
+          "sl": 47,
+          "tp": 33
+        }
+      },
+      "cum_10y": 59.43,
+      "max_mdd": 27.974,
+      "avg_ra": 1.311
+    },
+    {
+      "label": "F. 하락장만 회피 (up=T,dn=N,rg=T, SL-7, TP+15/30, B60/S30, holdN)",
+      "cfg": {
+        "table": {
+          "up": "trend",
+          "down": "none",
+          "range": "trend"
+        },
+        "sl": -7.0,
+        "tp_pct": 15.0,
+        "tp_frac": 0.3,
+        "buy": 60.0,
+        "sell": 30.0,
+        "hold_none": true
+      },
+      "segs": {
+        "train": {
+          "total_return_pct": 23.383,
+          "max_drawdown_pct": 28.402,
+          "daily_vol_pct": 0.774,
+          "risk_adjusted": 0.7749,
+          "inv": 56.9,
+          "trades": 892,
+          "sl": 176,
+          "tp": 110
+        },
+        "blind": {
+          "total_return_pct": 6.166,
+          "max_drawdown_pct": 14.694,
+          "daily_vol_pct": 0.898,
+          "risk_adjusted": 0.3716,
+          "inv": 64.5,
+          "trades": 378,
+          "sl": 77,
+          "tp": 41
+        },
+        "live": {
+          "total_return_pct": 31.562,
+          "max_drawdown_pct": 24.003,
+          "daily_vol_pct": 1.087,
+          "risk_adjusted": 1.2097,
+          "inv": 46.1,
+          "trades": 369,
+          "sl": 79,
+          "tp": 46
+        }
+      },
+      "cum_10y": 72.33,
+      "max_mdd": 28.402,
+      "avg_ra": 0.785
+    }
+  ],
+  "U3: 적정단가 혼합 31종목 (3천~25만원)": [
+    {
+      "label": "A. 기존 기준선 (all-trend, SL-7, TP+10/30, B65/S40)",
+      "cfg": {
+        "table": {
+          "up": "trend",
+          "down": "trend",
+          "range": "trend"
+        },
+        "sl": -7.0,
+        "tp_pct": 10.0,
+        "tp_frac": 0.3,
+        "buy": 65.0,
+        "sell": 40.0,
+        "hold_none": false
+      },
+      "segs": {
+        "train": {
+          "total_return_pct": 33.611,
+          "max_drawdown_pct": 28.869,
+          "daily_vol_pct": 0.774,
+          "risk_adjusted": 1.0969,
+          "inv": 53.2,
+          "trades": 1631,
+          "sl": 174,
+          "tp": 198
+        },
+        "blind": {
+          "total_return_pct": 36.665,
+          "max_drawdown_pct": 19.309,
+          "daily_vol_pct": 0.96,
+          "risk_adjusted": 1.7238,
+          "inv": 57.3,
+          "trades": 625,
+          "sl": 72,
+          "tp": 85
+        },
+        "live": {
+          "total_return_pct": 37.71,
+          "max_drawdown_pct": 17.853,
+          "daily_vol_pct": 1.032,
+          "risk_adjusted": 1.8964,
+          "inv": 46.0,
+          "trades": 620,
+          "sl": 87,
+          "tp": 89
+        }
+      },
+      "cum_10y": 151.46,
+      "max_mdd": 28.869,
+      "avg_ra": 1.572
+    },
+    {
+      "label": "B. 국면표만 전환 (up=T,dn=N,rg=D, SL-7, TP+10/30, B65/S40)",
+      "cfg": {
+        "table": {
+          "up": "trend",
+          "down": "none",
+          "range": "dip"
+        },
+        "sl": -7.0,
+        "tp_pct": 10.0,
+        "tp_frac": 0.3,
+        "buy": 65.0,
+        "sell": 40.0,
+        "hold_none": false
+      },
+      "segs": {
+        "train": {
+          "total_return_pct": 27.7,
+          "max_drawdown_pct": 18.663,
+          "daily_vol_pct": 0.518,
+          "risk_adjusted": 1.3726,
+          "inv": 22.2,
+          "trades": 1387,
+          "sl": 82,
+          "tp": 86
+        },
+        "blind": {
+          "total_return_pct": 25.202,
+          "max_drawdown_pct": 6.884,
+          "daily_vol_pct": 0.623,
+          "risk_adjusted": 2.9623,
+          "inv": 22.2,
+          "trades": 446,
+          "sl": 31,
+          "tp": 40
+        },
+        "live": {
+          "total_return_pct": 27.113,
+          "max_drawdown_pct": 9.256,
+          "daily_vol_pct": 0.725,
+          "risk_adjusted": 2.4691,
+          "inv": 18.6,
+          "trades": 357,
+          "sl": 35,
+          "tp": 41
+        }
+      },
+      "cum_10y": 103.23,
+      "max_mdd": 18.663,
+      "avg_ra": 2.268
+    },
+    {
+      "label": "C. 균형 추천안1 (up=T,dn=N,rg=D, SL-7, TP+15/30, B65/S30, holdN)",
+      "cfg": {
+        "table": {
+          "up": "trend",
+          "down": "none",
+          "range": "dip"
+        },
+        "sl": -7.0,
+        "tp_pct": 15.0,
+        "tp_frac": 0.3,
+        "buy": 65.0,
+        "sell": 30.0,
+        "hold_none": true
+      },
+      "segs": {
+        "train": {
+          "total_return_pct": 26.756,
+          "max_drawdown_pct": 22.681,
+          "daily_vol_pct": 0.678,
+          "risk_adjusted": 1.0984,
+          "inv": 48.7,
+          "trades": 1070,
+          "sl": 172,
+          "tp": 72
+        },
+        "blind": {
+          "total_return_pct": 67.106,
+          "max_drawdown_pct": 10.934,
+          "daily_vol_pct": 0.803,
+          "risk_adjusted": 5.2685,
+          "inv": 42.6,
+          "trades": 365,
+          "sl": 51,
+          "tp": 39
+        },
+        "live": {
+          "total_return_pct": 33.539,
+          "max_drawdown_pct": 9.266,
+          "daily_vol_pct": 0.78,
+          "risk_adjusted": 3.0363,
+          "inv": 29.1,
+          "trades": 295,
+          "sl": 49,
+          "tp": 33
+        }
+      },
+      "cum_10y": 182.86,
+      "max_mdd": 22.681,
+      "avg_ra": 3.134
+    },
+    {
+      "label": "D. 방어 추천안2 (up=T,dn=N,rg=D, SL-5, TP+15/30, B70/S30, holdN)",
+      "cfg": {
+        "table": {
+          "up": "trend",
+          "down": "none",
+          "range": "dip"
+        },
+        "sl": -5.0,
+        "tp_pct": 15.0,
+        "tp_frac": 0.3,
+        "buy": 70.0,
+        "sell": 30.0,
+        "hold_none": true
+      },
+      "segs": {
+        "train": {
+          "total_return_pct": 56.189,
+          "max_drawdown_pct": 14.414,
+          "daily_vol_pct": 0.561,
+          "risk_adjusted": 3.5173,
+          "inv": 31.5,
+          "trades": 893,
+          "sl": 184,
+          "tp": 61
+        },
+        "blind": {
+          "total_return_pct": 42.863,
+          "max_drawdown_pct": 9.507,
+          "daily_vol_pct": 0.73,
+          "risk_adjusted": 3.8145,
+          "inv": 31.4,
+          "trades": 286,
+          "sl": 56,
+          "tp": 30
+        },
+        "live": {
+          "total_return_pct": 24.396,
+          "max_drawdown_pct": 8.615,
+          "daily_vol_pct": 0.813,
+          "risk_adjusted": 2.3393,
+          "inv": 20.5,
+          "trades": 263,
+          "sl": 59,
+          "tp": 27
+        }
+      },
+      "cum_10y": 177.57,
+      "max_mdd": 14.414,
+      "avg_ra": 3.224
+    },
+    {
+      "label": "E. 중립 적극안3 (up=T,dn=N,rg=D, SL-7, TP+15/30, B60/S30, holdN)",
+      "cfg": {
+        "table": {
+          "up": "trend",
+          "down": "none",
+          "range": "dip"
+        },
+        "sl": -7.0,
+        "tp_pct": 15.0,
+        "tp_frac": 0.3,
+        "buy": 60.0,
+        "sell": 30.0,
+        "hold_none": true
+      },
+      "segs": {
+        "train": {
+          "total_return_pct": 49.113,
+          "max_drawdown_pct": 33.946,
+          "daily_vol_pct": 0.805,
+          "risk_adjusted": 1.3738,
+          "inv": 58.5,
+          "trades": 1411,
+          "sl": 228,
+          "tp": 105
+        },
+        "blind": {
+          "total_return_pct": 108.135,
+          "max_drawdown_pct": 11.17,
+          "daily_vol_pct": 0.997,
+          "risk_adjusted": 8.2124,
+          "inv": 54.9,
+          "trades": 508,
+          "sl": 78,
+          "tp": 50
+        },
+        "live": {
+          "total_return_pct": 53.489,
+          "max_drawdown_pct": 13.794,
+          "daily_vol_pct": 1.043,
+          "risk_adjusted": 3.3775,
+          "inv": 38.8,
+          "trades": 388,
+          "sl": 65,
+          "tp": 42
+        }
+      },
+      "cum_10y": 376.36,
+      "max_mdd": 33.946,
+      "avg_ra": 4.321
+    },
+    {
+      "label": "F. 하락장만 회피 (up=T,dn=N,rg=T, SL-7, TP+15/30, B60/S30, holdN)",
+      "cfg": {
+        "table": {
+          "up": "trend",
+          "down": "none",
+          "range": "trend"
+        },
+        "sl": -7.0,
+        "tp_pct": 15.0,
+        "tp_frac": 0.3,
+        "buy": 60.0,
+        "sell": 30.0,
+        "hold_none": true
+      },
+      "segs": {
+        "train": {
+          "total_return_pct": 48.272,
+          "max_drawdown_pct": 34.052,
+          "daily_vol_pct": 0.899,
+          "risk_adjusted": 1.3427,
+          "inv": 71.9,
+          "trades": 1208,
+          "sl": 229,
+          "tp": 139
+        },
+        "blind": {
+          "total_return_pct": 30.27,
+          "max_drawdown_pct": 16.966,
+          "daily_vol_pct": 1.153,
+          "risk_adjusted": 1.5833,
+          "inv": 77.0,
+          "trades": 484,
+          "sl": 89,
+          "tp": 60
+        },
+        "live": {
+          "total_return_pct": 37.468,
+          "max_drawdown_pct": 29.291,
+          "daily_vol_pct": 1.289,
+          "risk_adjusted": 1.1865,
+          "inv": 59.8,
+          "trades": 489,
+          "sl": 105,
+          "tp": 59
+        }
+      },
+      "cum_10y": 165.52,
+      "max_mdd": 34.052,
+      "avg_ra": 1.371
+    }
+  ]
+}

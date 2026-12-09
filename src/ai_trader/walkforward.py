@@ -16,7 +16,7 @@ import json
 
 import pandas as pd
 
-from . import autoresearch, backtest, benchmark, brain, broker as bk, config as C, history, journal
+from . import autoresearch, backtest, benchmark, brain, broker as bk, config as C, data, history, journal, regime
 
 SEGMENTS = ("train", "blind", "live")
 
@@ -68,29 +68,38 @@ def run_segment(feed: history.HistoryFeed, name: str, lo, hi, policy_text: str,
     broker = bk.PaperBroker.fresh(start_cash)
     feed.seek(lo)
     curve, days, stopped, tf_days = [], 0, 0, {tf: 0 for tf in timeframes}
+    labels, day_trades, scopes = [], [], set()
+    policy_used = True          # backtest 와 같다: 한 사이클이라도 안 읽었으면 정책 평가가 아니다
+    # 데이터는 '005930.KS', 브로커·brain 은 '005930' 으로 부른다 (history.SymbolView 와 같은 규칙).
+    raw = {t.split(".")[0]: t for t in tickers}
 
     while feed.now <= hi:
-        prices = feed.prices(tickers)
-        prices = {k: v for k, v in prices.items() if v > 0}
+        px = feed.prices(list(raw.values()))
+        prices = {s: px[t] for s, t in raw.items() if px.get(t, 0) > 0}
         if prices:
+            fills_before = len(broker.fills)
             broker.roll_day(prices, today=f"{name}-{days:04d}")
             broker.check_kill_switch(prices)
-            for hit in broker.stop_loss_breaches(prices):  # 경계는 판단보다 먼저다
+            for hit in broker.guardrail_exits(prices):  # 경계는 판단보다 먼저다
                 try:
-                    broker.sell(hit["symbol"], hit["qty"], hit["price"])
-                    stopped += 1
+                    broker.exit(hit)
+                    stopped += hit["kind"] == "stop_loss"
                 except bk.Rejected:
                     pass
-            snapshot = broker.snapshot(prices)
-            obs = history.observe_mtf(feed, list(prices), timeframes)
+            obs = observe(feed, [raw[s] for s in prices], timeframes)
+            market = regime.annotate(obs)   # 라이브와 같은 입력: 종목별 regime 도 단다
+            snapshot = {**broker.snapshot(prices), "market_regime": market}
             # "썼다/안 썼다"가 아니라 "구간의 몇 %를 덮었나"를 센다.
             # 3년 구간에서 마지막 1년만 있는 타임프레임을 '썼다'고 적으면 거짓말이 된다.
             for tf in timeframes:
                 if any(e["timeframes"].get(tf, {}).get("status") == "ok" for e in obs):
                     tf_days[tf] += 1
-            verdict = brain.decide(snapshot, obs, history=None, policy_text=policy_text)
+            # backtest 와 같은 경로: 일별 재생에 CLI 를 안 쓰고, API 키가 없으면 퀀트 대역이 국면 표를 읽는다.
+            verdict = backtest.brain_decide(snapshot, obs, policy_text)
+            policy_used = policy_used and bool(verdict.get("policy_used"))
+            scopes.add(verdict.get("policy_scope"))
             for d in brain.validate(verdict.get("decisions", []), snapshot, prices,
-                                universe=tickers):
+                                universe=list(raw)):
                 try:
                     (broker.buy(d["symbol"], d["sleeve"], d["quantity"], prices[d["symbol"]])
                      if d["action"] == "BUY" else
@@ -98,6 +107,8 @@ def run_segment(feed: history.HistoryFeed, name: str, lo, hi, policy_text: str,
                 except bk.Rejected:
                     pass
             curve.append(broker.equity(prices))
+            labels.append(market["label"])
+            day_trades.append(len(broker.fills) - fills_before)
             journal.log_metrics(mlf, {f"{name}_equity": curve[-1]}, step=days)
             days += 1
         if not feed.advance():
@@ -105,8 +116,8 @@ def run_segment(feed: history.HistoryFeed, name: str, lo, hi, policy_text: str,
 
     if not curve:
         return {"segment": name, "status": "확보 불가 — 이 구간에 캔들이 없다", "days": 0}
-    prices = feed.prices(tickers)
-    final = broker.snapshot({k: v for k, v in prices.items() if v > 0})
+    prices = feed.prices(list(raw.values()))
+    final = broker.snapshot({s: prices[t] for s, t in raw.items() if prices.get(t, 0) > 0})
     return {
         "segment": name, "status": "완료",
         "from": str(lo.date()), "to": str(hi.date()), "days": len(curve),
@@ -116,14 +127,37 @@ def run_segment(feed: history.HistoryFeed, name: str, lo, hi, policy_text: str,
         "aggressive_return_pct": round(
             (final["sleeves"]["AGGRESSIVE"]["equity"] / (start_cash * C.SLEEVES["AGGRESSIVE"]) - 1) * 100, 3),
         "trades": len(broker.fills),
+        "by_regime": regime.segment_stats(curve, labels, day_trades),
         "stop_loss_exits": stopped,
         "vs_benchmark": benchmark.alpha(curve, end=hi),
         "brain": verdict.get("brain"),
+        "policy_used": policy_used,
+        "policy_scope": ("modes" if "modes" in scopes else "full") if policy_used else None,
         "timeframe_coverage_pct": {k: round(v / len(curve) * 100, 1)
                                   for k, v in tf_days.items() if v},
         "timeframes_missing": [k for k, v in tf_days.items() if not v],
         "equity_curve": [round(v) for v in curve],
     }
+
+
+def observe(feed: history.HistoryFeed, tickers: list[str], timeframes: list[str]) -> list[dict]:
+    """멀티 TF 팩에 라이브·backtest 와 같은 일봉 관측(closes_60d·indicators·quant)을 얹는다.
+
+    일봉은 feed.candles 로만 받는다 — 시계(feed.now)까지의 봉만 나오므로 미래가 안 샌다.
+    """
+    code = {t: t.split(".")[0] for t in tickers}
+    daily = {r["symbol"]: r for r in data.observe(history.SymbolView(feed), list(code.values()),
+                                                   with_news=False)}
+    return [{**daily.get(code[e["symbol"]], {}), **e, "symbol": code[e["symbol"]]}
+            for e in history.observe_mtf(feed, tickers, timeframes)]
+
+
+def unseen_regimes(results: list[dict]) -> dict:
+    """블라인드·실전에 나왔는데 학습 구간에는 한 번도 없던 국면. 과적합 경고다."""
+    seen = {r["segment"]: {lab for lab, s in (r.get("by_regime") or {}).items()
+                            if s.get("days") and lab != "unknown"} for r in results}
+    train = seen.get("train", set())
+    return {seg: sorted(seen[seg] - train) for seg in ("blind", "live") if seen.get(seg, set()) - train}
 
 
 def run(train_y: float = 3, blind_y: float = 1, live_y: float = 1, top: int = 20,
@@ -164,18 +198,27 @@ def run(train_y: float = 3, blind_y: float = 1, live_y: float = 1, top: int = 20
                 f"{name}_return_pct": res["total_return_pct"],
                 f"{name}_max_drawdown_pct": res["max_drawdown_pct"],
                 f"{name}_risk_adjusted": res["risk_adjusted"],
-                f"{name}_trades": res["trades"]})
+                f"{name}_trades": res["trades"],
+                **regime.flat_metrics(res["by_regime"], prefix=f"{name}_regime")})
+            print("          국면 " + ", ".join(
+                f"{lab} {s['days']}일 {s['return_pct']:+.2f}%" for lab, s in sorted(res["by_regime"].items())))
 
             # 학습 구간이 끝난 뒤에만 정책을 고친다. 블라인드·실전에서는 절대 손대지 않는다.
             if name == "train" and improve_iters:
                 print(f"  [train] 자기개선 {improve_iters}회 …")
-                autoresearch.run(iters=improve_iters, days=min(90, res["days"]))
+                # end=hi: 개선 재생도 학습 구간 끝까지만 본다. 안 주면 데이터 끝(=실전 구간)을 재생한다.
+                autoresearch.run(iters=improve_iters, days=min(90, res["days"]),
+                                 source="history", end=hi)
                 policy = C.POLICY.read_text(encoding="utf-8")
 
+    unseen = unseen_regimes(results)
+    for seg, labs in unseen.items():
+        print(f"[walkforward] 경고: {seg} 에 학습에 없던 국면 {labs} — 이 국면 성과는 학습이 보증하지 않는다")
     out = {"plan": {"have_days": plan["have_days"], "want_days": plan["want_days"],
                     "sufficient": plan["sufficient"], "shortfall_days": plan["shortfall_days"]},
            "data_available": avail, "tickers": len(tickers),
-           "timeframes": timeframes, "segments": results}
+           "timeframes": timeframes, "segments": results,
+           "regime_coverage": {"학습에 없던 국면": unseen}}
     journal.jot("walkforward", {**out, "segments": [
         {k: v for k, v in r.items() if k != "equity_curve"} for r in results]})
     journal.note("walkforward",
@@ -187,7 +230,9 @@ def run(train_y: float = 3, blind_y: float = 1, live_y: float = 1, top: int = 20
                      f"{r.get('risk_adjusted','-')} | {r.get('trades','-')} | "
                      f"{', '.join(f'{k} {v}%' for k, v in sorted(r.get('timeframe_coverage_pct', {}).items())) or '-'} | "
                      f"{','.join(r.get('timeframes_missing', [])) or '-'} |"
-                     for r in results))
+                     for r in results)
+                 + "\n\n**학습에 없던 국면**: " + ("; ".join(
+                     f"{seg} {', '.join(labs)}" for seg, labs in unseen.items()) or "없음"))
     return out
 
 
@@ -206,6 +251,7 @@ def main(argv: list[str] | None = None) -> int:
               [t.strip() for t in args.timeframes.split(",") if t.strip()],
               args.improve_iters)
     print(json.dumps({"plan": out["plan"], "data_available": out["data_available"],
+                      "regime_coverage": out["regime_coverage"],
                       "segments": [{k: v for k, v in s.items() if k != "equity_curve"}
                                    for s in out["segments"]]}, ensure_ascii=False, indent=2))
     return 0

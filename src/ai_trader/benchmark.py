@@ -52,7 +52,10 @@ def curve(days: int, end=None, symbol: str = None) -> list[float]:
     if df.empty:
         return []
     if end is not None:
-        df = df[df["ts"] <= pd.Timestamp(end, tz="UTC")]
+        # 워크포워드는 시간대가 붙은 경계를 넘긴다 — tz= 인자는 그런 값을 거부한다
+        ts = pd.Timestamp(end)
+        ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+        df = df[df["ts"] <= ts]
     return [float(x) for x in df["close"].tail(days)]
 
 

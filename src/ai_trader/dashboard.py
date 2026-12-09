@@ -26,8 +26,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from . import (benchmark, brain, broker as bk, config as C, correlation,
-               dart, data, engine, journal, news)
+from . import (backtest, benchmark, brain, broker as bk, config as C, correlation,
+               dart, data, engine, indicators, journal, news, quant, regime)
 
 WEB = Path(__file__).resolve().parent / "web"
 TOKEN = os.getenv("AI_TRADER_DASH_TOKEN") or secrets.token_urlsafe(9)
@@ -35,18 +35,25 @@ DAY_ANCHOR = C.LAB / "kiwoom_day.json"   # 당일 수익률의 기준점. 증권
 
 _cache: dict[str, tuple[float, object]] = {}
 _lock = threading.Lock()
+_key_locks: dict[str, threading.Lock] = {}
 
 
 def cached(key: str, ttl: float, build):
-    """같은 화면을 여러 번 새로고침해도 시세를 매번 다시 받지 않게 한다."""
+    """같은 화면을 여러 번 새로고침해도 시세를 매번 다시 받지 않게 한다(키별 single-flight 락)."""
     with _lock:
         hit = _cache.get(key)
         if hit and time.time() - hit[0] < ttl:
             return hit[1]
-    value = build()
-    with _lock:
-        _cache[key] = (time.time(), value)
-    return value
+        klock = _key_locks.setdefault(key, threading.Lock())
+    with klock:
+        with _lock:
+            hit = _cache.get(key)
+            if hit and time.time() - hit[0] < ttl:
+                return hit[1]
+        value = build()
+        with _lock:
+            _cache[key] = (time.time(), value)
+        return value
 
 
 # ---------------------------------------------------------------- 데이터 조립
@@ -116,7 +123,7 @@ def lab_state() -> dict:
     broker = bk.PaperBroker.load()
     feed = _feed()
     try:
-        prices = feed.prices(C.UNIVERSE)
+        prices = cached("lab-prices", 5, lambda: feed.prices(C.UNIVERSE))
     except Exception as exc:
         prices = {}
         journal.jot("incidents", {"kind": "dashboard_price_failed", "detail": str(exc)[:200]})
@@ -138,6 +145,7 @@ def _named(snap: dict) -> dict:
 
 
 def guardrails() -> dict:
+    modes = regime.parse_policy_modes(C.POLICY.read_text(encoding="utf-8")) if C.POLICY.exists() else {"table": {}}
     return {
         "sleeves": C.SLEEVES,
         "market_weights": C.MARKET_WEIGHTS,
@@ -146,13 +154,22 @@ def guardrails() -> dict:
         "max_position_pct": round(C.MAX_POSITION_PCT * 100, 2),
         "stop_loss_pct": round(C.STOP_LOSS_PCT, 2),
         "take_profit_pct": round(C.TAKE_PROFIT_PCT, 2),
+        "take_profit_fraction": round(C.TAKE_PROFIT_FRACTION * 100, 1),
+        "quant_buy": C.QUANT_BUY_ABOVE,
+        "quant_sell": C.QUANT_SELL_BELOW,
+        "above_ma60": C.QUANT_ABOVE_MA60,
+        "golden_ma": C.QUANT_GOLDEN_MA,
+        "sl_cooldown_days": C.STOP_LOSS_COOLDOWN_DAYS,
+        "min_breadth_pct": round(C.MIN_BREADTH_PCT * 100, 1),
+        "regime_modes": modes.get("table", {}),
+        "kr_venue": bk.VENUES["KR"].name,
         "watch_seconds": C.WATCH_SECONDS,
         "kr_sessions": list(data.KR_SESSIONS),
         "daily_loss_kill_pct": round(-C.DAILY_LOSS_KILL_PCT * 100, 2),
         "max_orders_per_cycle": C.MAX_ORDERS_PER_CYCLE,
-        "cycle_seconds": C.CYCLE_SECONDS,
+        "cycle_seconds": engine.live_cycle_seconds(),
         "benchmark": C.BENCHMARK,
-        "live_trading": C.LIVE_TRADING,
+        "live_trading": engine.live_trading_flag(),
         "universe": len(C.UNIVERSE),
     }
 
@@ -251,8 +268,40 @@ def radar() -> dict:
     symbols = [str(w.get("symbol") or "") for w in watch]
     symbols = [s for s in symbols if s in C.UNIVERSE]
     if not symbols:
-        return {"rows": [], "source": "LLM", "as_of": "",
-                "selected_at": selected_at, "selected_by": selected_by}
+        # LLM 관심목록이 아직 없으면 현재 유니버스 실시간 국면·퀀트 스캐너를 보여준다
+        feed = _feed()
+        pack = data.observe(feed, C.UNIVERSE, with_news=False)
+        market = regime.annotate(pack)
+        modes = regime.parse_policy_modes(C.POLICY.read_text(encoding="utf-8")) if C.POLICY.exists() else {"table": {}}
+        active_mode = regime.mode_for(modes.get("table", {}), market)
+        rows = []
+        for o in pack:
+            ind = o.get("indicators") or {}
+            obs = o.get("observed") or {}
+            t_q = o.get("quant") or {}
+            d_q = quant.measure(ind, mode="dip") if ind and not ind.get("unavailable") else {"score": 0, "reasons": []}
+            sc = (d_q.get("score") if active_mode == "dip" else t_q.get("score")) or 0
+            rows.append({
+                "symbol": o["symbol"], "name": o.get("name"), "market": o.get("market"),
+                "as_of": o.get("as_of"), "sector": o.get("sector") or "",
+                "score": sc, "trend_score": t_q.get("score"), "dip_score": d_q.get("score"),
+                "conviction": round(min(1.0, float(sc) / 100.0), 2),
+                "thesis": f"{active_mode.upper()} {sc:.1f}점 · trend {t_q.get('score') or 0:.1f} / dip {d_q.get('score') or 0:.1f}",
+                "risk": f"일변동 {obs.get('daily_vol_pct') or 0:.2f}% · 국면 {(o.get('regime') or {}).get('label', '—')}",
+                "reasons": (d_q if active_mode == "dip" else t_q).get("reasons", []),
+                "parts": (d_q if active_mode == "dip" else t_q).get("parts", {}),
+                "last": obs.get("last"), "chg_1d_pct": obs.get("chg_1d_pct"),
+                "chg_20d_pct": obs.get("chg_20d_pct"),
+                "rsi": ind.get("rsi14"), "rsi_zone": ind.get("rsi_zone"),
+                "alignment": (ind.get("ma") or {}).get("alignment"),
+                "adx": (ind.get("adx") or {}).get("strength"),
+            })
+        rows.sort(key=lambda r: -(r["score"] or 0))
+        as_of = max((str(r.get("as_of") or "") for r in rows), default="")
+        return {"rows": rows[:15], "source": feed.source, "as_of": as_of,
+                "mode": "scanner", "market_regime": market, "active_mode": active_mode,
+                "selected_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "selected_by": f"실시간 스캐너 ({market.get('label', '—')} → {active_mode})"}
     feed = _feed()
     pack = data.observe(feed, symbols, with_news=False)
     measured = {o["symbol"]: o for o in pack}
@@ -290,10 +339,13 @@ def radar() -> dict:
 
 
 def portfolio() -> dict:
-    state = C.MOCK_STATE if C.KIWOOM_MODE == "demo" else C.STATE
+    state = C.MOCK_STATE if (C.KIWOOM_MODE == "demo" and C.have_kiwoom_keys()) else C.STATE
     broker = bk.PaperBroker.load(state)
     feed = _feed()
-    prices = feed.prices(C.UNIVERSE)
+    try:
+        prices = cached("lab-prices", 5, lambda: feed.prices(C.UNIVERSE))
+    except Exception:
+        prices = {}
     snap = broker.snapshot(prices)
     held = list(broker.positions)
     div = {"symbols": len(held), "note": "보유 2종목 미만 — 상관관계 없음"}
@@ -353,8 +405,10 @@ def account_state() -> dict:
     KIWOOM_MODE=demo 동안에는 키움 모의계좌만 표시한다. 사용자가 실계좌 화면을 명시적으로
     요청하기 전에는 토스 실계좌를 대시보드에 섞지 않는다.
     """
-    mock = C.KIWOOM_MODE == "demo"
-    venues = {"KR": bk.KiwoomVenue} if mock else bk.VENUES
+    mock = C.KIWOOM_MODE == "demo" and C.have_kiwoom_keys()
+    venues = {"KR": bk.KiwoomVenue} if mock else {
+        m: cls for m, cls in bk.VENUES.items() if C.MARKET_WEIGHTS.get(m, 0) > 0 or not cls.unavailable()
+    }
     out = {"markets": {}, "mode": "mock" if mock else "live",
            "generated_at": time.strftime("%Y-%m-%d %H:%M:%S")}
     for market, cls in venues.items():
@@ -429,6 +483,243 @@ def control_state() -> dict:
                           "name": data.NAMES.get(s, s)} for s in C.UNIVERSE]}
 
 
+# ---------------------------------------------------------- 실시간 백테스트 상태
+
+_bt_lock = threading.Lock()
+_bt_job: dict = {
+    "status": "idle", "days": 0, "day": 0, "total_days": 0, "progress_pct": 0.0,
+    "started_at": "", "finished_at": "", "elapsed_sec": 0.0,
+    "current_date": "", "current_regime": "", "active_mode": "",
+    "equity_curve": [], "bench_curve": [], "dates": [],
+    "metrics": {}, "vs_benchmark": {}, "by_regime": {}, "recent_trades": [],
+    "error": "",
+}
+
+
+def _downsample(xs: list, limit: int = 240) -> list:
+    if len(xs) <= limit:
+        return xs
+    step = (len(xs) - 1) / (limit - 1)
+    return [xs[int(round(i * step))] for i in range(limit)]
+
+
+def _run_live_backtest(days: int) -> None:
+    import pandas as pd
+    t0 = time.time()
+    try:
+        df = pd.read_parquet(C.ROOT / "data" / "bars_1d.parquet")
+        df["ts"] = pd.to_datetime(df["ts"], utc=True)
+        df["sym"] = df["ticker"].str.split(".").str[0]
+        sub = df[df["sym"].isin(C.UNIVERSE)].sort_values(["sym", "ts"])
+        if sub.empty:
+            raise RuntimeError("data/bars_1d.parquet 에 현재 유니버스 일봉이 없다")
+
+        by_sym: dict[str, list[tuple[pd.Timestamp, dict]]] = {}
+        for sym, g in sub.groupby("sym"):
+            by_sym[sym] = [(r.ts, {
+                "date": str(r.ts.date()), "open": float(r.open), "high": float(r.high),
+                "low": float(r.low), "close": float(r.close), "volume": float(r.volume),
+            }) for r in g.itertuples(index=False)]
+
+        all_dates = sorted(sub["ts"].unique())
+        warmup = 60
+        sim_dates = all_dates[max(warmup, len(all_dates) - days):]
+        if not sim_dates:
+            raise RuntimeError("재생할 거래일이 부족하다")
+
+        policy_text = C.POLICY.read_text(encoding="utf-8") if C.POLICY.exists() else ""
+        modes = regime.parse_policy_modes(policy_text)
+        table = modes["table"]
+        broker = bk.PaperBroker.fresh(C.START_CASH)
+        bench_df = benchmark.load(C.BENCHMARK)
+        bench_map = {str(r.ts.date()): float(r.close) for r in bench_df.itertuples(index=False)} if not bench_df.empty else {}
+
+        ptrs = {s: 0 for s in by_sym}
+        curve, dates, labels, day_trades, bench_raw = [], [], [], [], []
+        recent_trades: list[dict] = []
+        stopped, tp_exits = 0, 0
+        total_days = len(sim_dates)
+
+        with _bt_lock:
+            _bt_job.update(total_days=total_days, error="")
+
+        for idx, ts in enumerate(sim_dates):
+            d_str = str(ts.date())
+            prices, obs_list = {}, []
+            for sym in C.UNIVERSE:
+                rows = by_sym.get(sym)
+                if not rows:
+                    continue
+                p = ptrs[sym]
+                while p < len(rows) and rows[p][0] <= ts:
+                    p += 1
+                ptrs[sym] = p
+                if p == 0:
+                    continue
+                bars = [b for _, b in rows[max(0, p - 60):p]]
+                close = bars[-1]["close"]
+                if close <= 0:
+                    continue
+                prices[sym] = close
+                closes = [b["close"] for b in bars]
+                vols = [b["volume"] for b in bars]
+                row = {"symbol": sym, "closes_60d": [round(c, 1) for c in closes],
+                       "observed": data.describe(closes, vols)}
+                try:
+                    facts = indicators.analyze(bars)
+                    row["indicators"] = facts
+                    row["quant"] = quant.measure(facts, mode="trend")
+                except Exception:
+                    row["indicators"] = {"unavailable": True}
+                    row["quant"] = {"unavailable": True}
+                obs_list.append(row)
+            if not prices:
+                continue
+
+            fills_before = len(broker.fills)
+            # 일봉 재생에서 당일 손실 한도(킬스위치)는 전일 종가 대비 낙폭으로 먼저 점검한다.
+            if broker.day:
+                broker.check_kill_switch(prices)
+            broker.roll_day(prices, today=d_str)
+            for hit in broker.guardrail_exits(prices):
+                try:
+                    broker.exit(hit)
+                    if hit["kind"] == "stop_loss":
+                        stopped += 1
+                    else:
+                        tp_exits += 1
+                    recent_trades.append({
+                        "date": d_str, "symbol": hit["symbol"],
+                        "name": data.NAMES.get(hit["symbol"], hit["symbol"]),
+                        "action": "SELL", "kind": hit["kind"],
+                        "qty": hit["qty"], "price": round(hit["price"], 1),
+                        "pnl_pct": hit["pnl_pct"],
+                    })
+                except bk.Rejected:
+                    pass
+
+            market = regime.annotate(obs_list)
+            mode = regime.mode_for(table, market)
+            snapshot = {**broker.snapshot(prices), "market_regime": market}
+            # 대시보드 실시간 백테스트는 ANTHROPIC_API_KEY 가 있어도 과금 API 를 태우지 않고 퀀트 대역만 실행한다.
+            verdict = brain._quant_fallback(snapshot, obs_list, policy_text=policy_text)
+            for ord_ in brain.validate(verdict.get("decisions", []), snapshot, prices, universe=C.UNIVERSE):
+                try:
+                    fill = (broker.buy(ord_["symbol"], ord_["sleeve"], ord_["quantity"], prices[ord_["symbol"]])
+                            if ord_["action"] == "BUY"
+                            else broker.sell(ord_["symbol"], ord_["quantity"], prices[ord_["symbol"]]))
+                    recent_trades.append({
+                        "date": d_str, "symbol": ord_["symbol"],
+                        "name": data.NAMES.get(ord_["symbol"], ord_["symbol"]),
+                        "action": ord_["action"], "kind": mode,
+                        "qty": fill["qty"], "price": round(prices[ord_["symbol"]], 1),
+                        "pnl_pct": None,
+                    })
+                except bk.Rejected:
+                    pass
+
+            eq = broker.equity(prices)
+            curve.append(round(eq))
+            dates.append(d_str)
+            labels.append(market["label"])
+            day_trades.append(len(broker.fills) - fills_before)
+            bpx = bench_map.get(d_str) or (bench_raw[-1] if bench_raw else None)
+            bench_raw.append(bpx)
+
+            if idx == total_days - 1 or (idx + 1) % max(1, total_days // 40) == 0:
+                sc = backtest.score(curve)
+                b_valid = [x for x in bench_raw if x]
+                b_norm = []
+                if b_valid:
+                    first_b = b_valid[0]
+                    b_norm = [round(C.START_CASH * (x or first_b) / first_b) for x in bench_raw]
+                with _bt_lock:
+                    _bt_job.update(
+                        day=idx + 1, total_days=total_days,
+                        progress_pct=round((idx + 1) / total_days * 100, 1),
+                        elapsed_sec=round(time.time() - t0, 1),
+                        current_date=d_str, current_regime=market["label"], active_mode=mode,
+                        equity_curve=_downsample(curve),
+                        bench_curve=_downsample(b_norm) if b_norm else [],
+                        dates=_downsample(dates),
+                        metrics={**sc, "trades": len(broker.fills),
+                                 "stop_loss_exits": stopped, "tp_exits": tp_exits,
+                                 "final_equity": curve[-1]},
+                        by_regime=regime.segment_stats(curve, labels, day_trades),
+                        recent_trades=recent_trades[-30:][::-1],
+                    )
+
+        vs = benchmark.alpha(curve, end=sim_dates[-1], symbol=C.BENCHMARK)
+        final_metrics = {**backtest.score(curve), "trades": len(broker.fills),
+                         "stop_loss_exits": stopped, "tp_exits": tp_exits,
+                         "final_equity": curve[-1] if curve else C.START_CASH}
+        by_reg = regime.segment_stats(curve, labels, day_trades)
+        journal.jot("backtests", {
+            "days": len(curve), "requested_days": days, "paper": True, "source": "history",
+            "brain": "quant-fallback", "policy_used": True, "policy_scope": "modes",
+            **final_metrics, "by_regime": by_reg, "vs_benchmark": vs,
+        })
+        with _bt_lock:
+            _bt_job.update(
+                status="done", progress_pct=100.0,
+                finished_at=time.strftime("%Y-%m-%d %H:%M:%S"),
+                elapsed_sec=round(time.time() - t0, 1),
+                metrics=final_metrics, vs_benchmark=vs, by_regime=by_reg,
+            )
+    except Exception as exc:
+        with _bt_lock:
+            _bt_job.update(status="error", error=f"{type(exc).__name__}: {exc}",
+                           finished_at=time.strftime("%Y-%m-%d %H:%M:%S"),
+                           elapsed_sec=round(time.time() - t0, 1))
+
+
+def start_backtest(days: int = 250) -> dict:
+    days = max(30, min(int(days or 250), 3000))
+    with _bt_lock:
+        if _bt_job.get("status") == "running":
+            return {"ok": False, "detail": "이미 백테스트가 실행 중이다", "job": dict(_bt_job)}
+        _bt_job.update(
+            status="running", days=days, day=0, total_days=days, progress_pct=0.0,
+            started_at=time.strftime("%Y-%m-%d %H:%M:%S"), finished_at="", elapsed_sec=0.0,
+            current_date="", current_regime="", active_mode="",
+            equity_curve=[], bench_curve=[], dates=[],
+            metrics={}, vs_benchmark={}, by_regime={}, recent_trades=[], error="",
+        )
+    threading.Thread(target=_run_live_backtest, args=(days,), daemon=True).start()
+    return {"ok": True, "days": days}
+
+
+def backtest_state() -> dict:
+    with _bt_lock:
+        job = dict(_bt_job)
+    cross_path = C.RESEARCH / "kr_cross_validation.json"
+    cross = {}
+    if cross_path.exists():
+        try:
+            cross = json.loads(cross_path.read_text(encoding="utf-8"))
+        except Exception:
+            cross = {}
+    exp_path = C.RESEARCH / "live_experiments.json"
+    live_exp = {}
+    if exp_path.exists():
+        try:
+            live_exp = json.loads(exp_path.read_text(encoding="utf-8"))
+        except Exception:
+            live_exp = {}
+    modes = regime.parse_policy_modes(C.POLICY.read_text(encoding="utf-8")) if C.POLICY.exists() else {"table": {}}
+    hist = [{k: v for k, v in r.items() if k != "equity_curve"}
+            for r in journal.read("backtests", limit=15)][::-1]
+    return {
+        "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "job": job,
+        "live_experiments": live_exp,
+        "policy_modes": modes.get("table", {}),
+        "guardrails": guardrails(),
+        "history": hist,
+        "cross_validation": cross,
+    }
+
+
 # 상태를 바꾸는 것은 POST 로만 받는다. 링크를 여는 것만으로 매매가 시작되면 안 된다.
 ACTIONS = {
     "/api/engine/start": engine.start,
@@ -440,15 +731,16 @@ ACTIONS = {
 ROUTES = {
     "/api/command": lambda q: command_state(),
     "/api/engine": lambda q: engine.status(),
-    "/api/radar": lambda q: cached("radar", 120, radar),
+    "/api/radar": lambda q: cached("radar", 60, radar),
     "/api/trades": lambda q: {"rows": trades()},
     "/api/portfolio": lambda q: portfolio(),
     "/api/control": lambda q: control_state(),
     "/api/financials": lambda q: financials((q.get("symbol") or [""])[0]),
-    # 증권사를 매번 부르므로 30초만 캐시한다. 새로고침을 눌러도 폭주하지 않는다.
-    "/api/account": lambda q: cached("account", 30, account_state),
+    "/api/backtest": lambda q: backtest_state(),
+    # 증권사를 매번 부르므로 10초 캐시한다. 자동 갱신에도 폭주하지 않는다.
+    "/api/account": lambda q: cached("account", 10, account_state),
     # 주문은 초 단위로 바뀐다 — 잔고보다 짧게 잡는다.
-    "/api/orders": lambda q: cached("orders", 15, orders_state),
+    "/api/orders": lambda q: cached("orders", 10, orders_state),
 }
 
 
@@ -463,6 +755,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
         self.end_headers()
         self.wfile.write(body)
 
@@ -476,13 +771,23 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         url = urlparse(self.path)
+        if url.path == "/api/backtest/run":
+            if not self._token_ok(url):
+                return self._json(401, {"error": "토큰이 맞지 않는다"})
+            q = parse_qs(url.query)
+            try:
+                days = int((q.get("days") or ["250"])[0])
+            except ValueError:
+                return self._json(400, {"error": "days 는 정수여야 한다"})
+            return self._json(200, start_backtest(days))
         if url.path not in ACTIONS:
             return self._json(404, {"error": "not found"})
         if not self._token_ok(url):
             return self._json(401, {"error": "토큰이 맞지 않는다"})
         try:
             out = ACTIONS[url.path]()
-            _cache.pop("check", None)  # 엔진 상태가 바뀌었으니 점검 캐시를 버린다
+            with _lock:
+                _cache.pop("check", None)  # 엔진 상태가 바뀌었으니 점검 캐시를 버린다
             return self._json(200, out)
         except Exception as exc:
             journal.jot("incidents", {"kind": "engine_error", "path": url.path,
