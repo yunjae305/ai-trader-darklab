@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import os
 import time
 
 import pandas as pd
@@ -33,7 +34,10 @@ def fetch_index(symbol: str = None, period: str = "10y") -> pd.DataFrame:
     out = pd.DataFrame({"ts": pd.to_datetime(raw.index, utc=True),
                         "close": raw["Close"].to_numpy()}).dropna()
     DATA.mkdir(parents=True, exist_ok=True)
-    out.to_parquet(path(symbol), index=False)
+    target = path(symbol)
+    tmp = target.with_suffix(f".tmp.{os.getpid()}.parquet")
+    out.to_parquet(tmp, index=False)
+    os.replace(tmp, target)
     return out
 
 
